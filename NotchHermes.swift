@@ -6,9 +6,24 @@ import SQLite3
 
 final class InputTextView: NSTextView {
     var onMouseDown: (() -> Void)?
+    var onImageDrop: ((String) -> Void)?
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
         onMouseDown?()   // fired the instant the field is clicked, before typing
+    }
+    // Drag-and-drop of image files: insert a MEDIA: token instead of the default behavior
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let board = sender.draggingPasteboard
+        if let urls = board.readObjects(forClasses: [NSURL.self],
+                                         options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let u = urls.first {
+            let ext = u.pathExtension.lowercased()
+            if ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"].contains(ext) {
+                onImageDrop?(u.path)
+                return true
+            }
+        }
+        return super.performDragOperation(sender)
     }
 }
 
@@ -153,11 +168,12 @@ enum DatabaseHelper {
     }
 }
 
-func runCLI(_ q: String, session: String?, model: String?) -> (String, Int32) {
+func runCLI(_ q: String, session: String?, model: String?, image: String? = nil) -> (String, Int32) {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/Users/simonjouanique/.hermes/hermes-agent/venv/bin/hermes")
     p.arguments = ["chat", "-q", q]
     if let s = session { p.arguments! += ["--resume", s] }
+    if let img = image { p.arguments! += ["--image", img] }
     if let m = model, m != "Default" { p.arguments! += ["-m", m] }
     let pipe = Pipe()
     p.standardOutput = pipe
@@ -507,6 +523,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollInput.drawsBackground = false
         let tv = InputTextView()
         tv.onMouseDown = { [weak self] in self?.placeholder.isHidden = true }
+        // dropped image file → insert a MEDIA: token the send path understands
+        tv.onImageDrop = { [weak self] path in
+            guard let self else { return }
+            var s = self.inputText.string
+            if !s.isEmpty && !s.hasSuffix(" ") { s += " " }
+            s += "MEDIA:\(path) "
+            self.inputText.string = s
+            self.placeholder.isHidden = true
+            self.growInput()
+        }
         tv.isRichText = false
         tv.font = NSFont.systemFont(ofSize: 13)
         tv.textColor = ink
@@ -738,16 +764,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Bubbles
 
+    // Render markdown-ish assistant output: bold/italic/code/links via
+    // NSAttributedString(markdown:) plus a small LaTeX-macro → unicode pass so
+    // math like \sqrt{2} or x^2 shows as √2, x² instead of raw TeX.
+    func renderMessage(_ raw: String, font: NSFont, color: NSColor) -> NSAttributedString {
+        var s = raw
+        let math: [(String, String)] = [
+            ("\\sqrt", "√"), ("\\times", "×"), ("\\div", "÷"), ("\\pm", "±"),
+            ("\\cdot", "·"), ("\\infty", "∞"), ("\\pi", "π"), ("\\alpha", "α"),
+            ("\\beta", "β"), ("\\theta", "θ"), ("\\Delta", "Δ"), ("\\neq", "≠"),
+            ("\\approx", "≈"), ("\\leq", "≤"), ("\\geq", "≥"), ("\\sum", "∑"),
+            ("\\int", "∫"), ("\\rightarrow", "→"), ("\\to", "→"),
+            ("^{2}", "²"), ("^{3}", "³"), ("^2", "²"), ("^3", "³"),
+            ("_{2}", "₂"), ("_{3}", "₃"),
+        ]
+        for (tex, uni) in math { s = s.replacingOccurrences(of: tex, with: uni) }
+        // strip leftover TeX braces: \sqrt{x} → √x handled above leaves "√{x}"
+        s = s.replacingOccurrences(of: "\\{", with: "{").replacingOccurrences(of: "\\}", with: "}")
+        // drop inline math delimiters so content between $…$ is parsed as markdown
+        s = s.replacingOccurrences(of: "$", with: "")
+        do {
+            let md = try NSAttributedString(markdown: s,
+                                            options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace),
+                                            baseURL: nil)
+            let out = NSMutableAttributedString(attributedString: md)
+            let mono = NSFont.monospacedSystemFont(ofSize: font.pointSize - 0.5, weight: .regular)
+            let codeBg = NSColor.black.withAlphaComponent(0.07)
+            // keep code spans distinct: markdown parser emits NSTextView's code attr as .markdownInlineCode? —
+            // on this OS the attr key is unavailable, so detect code runs via the source-representation-adjacent
+            // heuristic: runs with monospace already, otherwise leave default
+            let full = NSRange(location: 0, length: out.length)
+            out.enumerateAttribute(.font, in: full) { v, r, _ in
+                if let f = v as? NSFont, f.fontName.contains("Courier") || f.fontName.contains("Mono") {
+                    out.addAttributes([.font: mono, .backgroundColor: codeBg], range: r)
+                }
+            }
+            return out
+        } catch {
+            let out = NSMutableAttributedString(string: raw, attributes: [.font: font, .foregroundColor: color])
+            return out
+        }
+    }
+
+    // Extract embedded image paths from a message: "MEDIA:/abs/path.png" or bare
+    // absolute paths ending in an image extension that exist on disk.
+    // Returns the text with those tokens removed plus the valid paths.
+    func extractImagePaths(_ text: String) -> (String, [String]) {
+        guard let re = try? NSRegularExpression(
+            pattern: "(?:MEDIA:)?(/(?:Users|private|tmp)/[^\\s\\)\\]\\\"']+\\.(?:png|jpe?g|gif|webp|heic|tiff))",
+            options: [.caseInsensitive]) else { return (text, []) }
+        let ns = text as NSString
+        var paths: [String] = []
+        var ranges: [NSRange] = []
+        re.enumerateMatches(in: text, options: [], range: NSRange(location: 0, length: ns.length)) { m, _, _ in
+            guard let m else { return }
+            var p = ns.substring(with: m.range)
+            if p.lowercased().hasPrefix("media:") { p = String(p.dropFirst(6)) }
+            if FileManager.default.fileExists(atPath: p) {
+                paths.append(p)
+                ranges.append(m.range)
+            }
+        }
+        let ms = NSMutableString(string: text)
+        for r in ranges.reversed() {
+            ms.replaceCharacters(in: r, with: "")
+        }
+        let cleaned = (ms as String).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned, paths)
+    }
+
     func addBubble(_ text: String, role: String, muted: Bool = false) {
-        // Text container: inner padding so text never touches the rounded corners.
-        let tf = NSTextField(wrappingLabelWithString: text)
-        tf.font = NSFont.systemFont(ofSize: 12.5)
-        tf.textColor = muted ? subText : ink
-        tf.translatesAutoresizingMaskIntoConstraints = false
-        tf.isEditable = false
-        tf.isSelectable = true
-        tf.drawsBackground = false
-        tf.isBordered = false
+        let baseFont = NSFont.systemFont(ofSize: 12.5)
+        let textColor = muted ? subText : ink
+        // Pull embedded images out first; render only the remaining prose.
+        let (displayText, imagePaths) = extractImagePaths(text)
+        let hasText = !displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         let bubble = NSView()
         bubble.wantsLayer = true
@@ -767,13 +858,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             l.borderWidth = 1
             l.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
         }
-        bubble.addSubview(tf)
-        NSLayoutConstraint.activate([
-            tf.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 9),
-            tf.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -9),
-            tf.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 13),
-            tf.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -13),
-        ])
+
+        // Text (if any prose survives image extraction)
+        var tf: NSTextField?
+        if hasText {
+            let t = NSTextField(wrappingLabelWithString: "")
+            t.attributedStringValue = renderMessage(displayText, font: baseFont, color: textColor)
+            t.font = baseFont
+            t.textColor = textColor
+            t.translatesAutoresizingMaskIntoConstraints = false
+            t.isEditable = false
+            t.isSelectable = false   // clicking must not re-layout the label (selection strips attributed formatting)
+            t.lineBreakMode = .byWordWrapping
+            t.cell?.truncatesLastVisibleLine = false
+            t.cell?.usesSingleLineMode = false
+            t.drawsBackground = false
+            t.isBordered = false
+            bubble.addSubview(t)
+            NSLayoutConstraint.activate([
+                t.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 9),
+                t.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 13),
+                t.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -13),
+            ])
+            tf = t
+        }
+
+        // Image views stacked below the text (or alone when the message is image-only)
+        var images: [NSImageView] = []
+        for p in imagePaths {
+            guard let img = NSImage(contentsOfFile: p) else { continue }
+            let iv = NSImageView()
+            iv.image = img
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.wantsLayer = true
+            iv.layer!.cornerRadius = 8
+            iv.layer!.cornerCurve = .continuous
+            iv.layer!.masksToBounds = true
+            bubble.addSubview(iv)
+            // deterministic fit: never wider than 308pt or taller than 240pt, no upscale
+            let k = min(1, 308 / max(1, img.size.width), 240 / max(1, img.size.height))
+            iv.widthAnchor.constraint(equalToConstant: img.size.width * k).isActive = true
+            iv.heightAnchor.constraint(equalToConstant: img.size.height * k).isActive = true
+            iv.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 13).isActive = true
+            images.append(iv)
+        }
+        if !images.isEmpty {
+            // fixed bubble width so images never overflow the rounded corners
+            bubble.widthAnchor.constraint(equalToConstant: 334).isActive = true
+        }
+        // vertical chain: text → images → bubble bottom
+        var prevAnchor = hasText ? tf!.bottomAnchor : bubble.topAnchor
+        var gap: CGFloat = hasText ? 9 : 9
+        for iv in images {
+            iv.topAnchor.constraint(equalTo: prevAnchor, constant: gap).isActive = true
+            prevAnchor = iv.bottomAnchor
+            gap = 8
+        }
+        prevAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -9).isActive = true
 
         let wrap = NSStackView(views: [])
         wrap.orientation = .horizontal
@@ -888,13 +1030,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func send() {
-        let q = inputText.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty, !busy else { return }
+        let raw = inputText.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !busy else { return }
+        // Split the message into prose and an attached image path (MEDIA:token or bare path).
+        // The image goes to the CLI via --image so the model actually SEES it;
+        // the user bubble keeps the raw text so addBubble renders the image inline.
+        let (q, imgPaths) = extractImagePaths(raw)
+        let image = imgPaths.first
+        let proseOnly = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !proseOnly.isEmpty || image != nil else { return }
         clearPlaceholderIfPresent()
         inputText.string = ""
         placeholder.isHidden = !inputText.string.isEmpty
         growInput()
-        addBubble(q, role: "user")
+        addBubble(raw, role: "user")
         busy = true
         let spinner = NSTextField(labelWithString: "  thinking…")
         spinner.font = NSFont.systemFont(ofSize: 11)
@@ -904,7 +1053,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let session = currentSession
         let model = selectedModel
         DispatchQueue.global().async { [weak self] in
-            let (out, code) = runCLI(q, session: session, model: model)
+            let (out, code) = runCLI(proseOnly.isEmpty ? "Describe the attached image."
+                                                       : proseOnly,
+                                     session: session, model: model, image: image)
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busy = false

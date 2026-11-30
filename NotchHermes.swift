@@ -1435,6 +1435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var lastSentOptimistic: String? = nil
 
     func renderTranscript(_ msgs: [(role: String, text: String)]) {
+        userScrolledUp = false   // fresh render: resume auto scroll-to-bottom
         for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
         emptyPlaceholder = nil
         statusRow?.removeFromSuperview(); statusRow = nil
@@ -1917,27 +1918,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: Scrolling
 
     @objc func jumpToBottom() {
+        userScrolledUp = false
+        suppressScrollTracking = true   // ignore the programmatic scroll-back we're about to cause
         scrollToDate()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            self?.suppressScrollTracking = false
+            self?.updateScrollButton()
+        }
     }
 
     /// Show the floating ↓ pill when the transcript is scrolled up away from the bottom.
+    /// Guarded by an explicit flag, not `isHidden` — `isHidden` only flips in the animation's
+    /// completion handler, so checking it left the pill stuck when several updates raced.
+    /// Suppress the auto scroll-to-bottom while the user is reading up: only the ↓ pill jumps back.
+    var suppressScrollTracking = false
+
     func updateScrollButton() {
         guard let btn = scrollBottomButton else { return }
+        guard !suppressScrollTracking else { return }
+        stack.layoutSubtreeIfNeeded()
         let contentH = scroll.contentView.frame.height
         let cur = scroll.contentView.bounds.origin.y
         let maxOff = max(0, stack.frame.height - contentH + 12)
         let atBottom = maxOff - cur < 40
-        if atBottom != btn.isHidden { return }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.15
-            btn.animator().alphaValue = atBottom ? 0 : 1
-        }, completionHandler: {
-            btn.isHidden = atBottom
-        })
+        let shouldShow = !atBottom
+        if btn.isHidden == shouldShow {
+            btn.isHidden = !shouldShow
+            btn.alphaValue = shouldShow ? 1 : 0
+        }
     }
 
+    /// Auto-scroll helper: used when new content arrives. Honors `userScrolledUp`
+    /// (reading up the transcript during streaming → stay put, pill stays visible).
     func scrollToDate() {
         DispatchQueue.main.async {
+            guard !self.userScrolledUp else { return }
             self.stack.layoutSubtreeIfNeeded()
             let contentH = self.scroll.contentView.frame.height
             self.scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, self.stack.frame.height - contentH + 12)))
@@ -1946,17 +1961,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    // Live scroll tracking: keep the ↓ pill in sync while the user scrolls manually
+    // Live scroll tracking: keep the ↓ pill in sync while the user scrolls manually.
+    // Scrolling up during a turn also arms the "reading up" suppression so auto
+    // scroll-to-bottom stops yanking the view; clicking the pill clears it.
     var scrollObserver: Any? = nil
+    var userScrolledUp = false
+
     func startScrollObserving() {
         guard scrollObserver == nil else { return }
+        scrollContentView = scroll.contentView
+        scrollContentView?.postsBoundsChangedNotifications = true
+        scrollContentView?.postsFrameChangedNotifications = true
         scrollObserver = NotificationCenter.default.addObserver(
-            forName: NSView.frameDidChangeNotification, object: scroll.contentView, queue: .main
-        ) { [weak self] _ in self?.updateScrollButton() }
-        scroll.contentView.postsFrameChangedNotifications = true
-        NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
-        ) { [weak self] _ in self?.updateScrollButton() }
+        ) { [weak self] _ in self?.userDidScroll() }
+    }
+
+    var scrollContentView: NSClipView? = nil
+
+    func userDidScroll() {
+        guard !suppressScrollTracking else { return }
+        let contentH = scroll.contentView.frame.height
+        let cur = scroll.contentView.bounds.origin.y
+        let maxOff = max(0, stack.frame.height - contentH + 12)
+        let atBottom = maxOff - cur < 40
+        if !atBottom {
+            userScrolledUp = true
+        }
+        updateScrollButton()
     }
 
     // MARK: Notch attach + animate

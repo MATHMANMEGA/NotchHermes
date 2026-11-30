@@ -720,19 +720,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sep2.layer!.backgroundColor = hairline.cgColor
         clip.addSubview(sep2)
 
-        // Input bar: field + square send button, BOTH 44pt tall.
-        let send = NSButton()
+        // Input bar: field + square send button, both 34pt tall.
+        let send = NSButton(title: "↑", target: self, action: #selector(sendClicked))
         send.isBordered = false
-        send.target = self
-        send.action = #selector(sendClicked)
-        send.image = Self.symbol("arrow.up")
-        send.imagePosition = .imageOnly
-        send.imageScaling = .scaleProportionallyUpOrDown
+        send.font = NSFont.systemFont(ofSize: 14, weight: .bold)
         send.contentTintColor = .white
         send.identifier = NSUserInterfaceItemIdentifier("send")
         send.wantsLayer = true
         send.layer!.backgroundColor = blue.cgColor
-        send.layer!.cornerRadius = 12
+        send.layer!.cornerRadius = 10
         send.layer!.cornerCurve = .continuous
         sendButton = send
 
@@ -772,7 +768,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tv.isVerticallyResizable = true
         tv.autoresizingMask = [.width, .height]
         tv.textContainer?.widthTracksTextView = true
-        tv.textContainerInset = NSSize(width: 2, height: 13)
+        tv.textContainerInset = NSSize(width: 2, height: 9)
         tv.delegate = self
         tv.string = ""
         tv.frame = NSRect(x: 0, y: 0, width: 280, height: 50)
@@ -783,7 +779,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollInput.trailingAnchor.constraint(equalTo: field.trailingAnchor).isActive = true
         scrollInput.bottomAnchor.constraint(equalTo: field.bottomAnchor).isActive = true
         inputText = tv
-        scrollInputHeight = scrollInput.heightAnchor.constraint(equalToConstant: 44)
+        scrollInputHeight = scrollInput.heightAnchor.constraint(equalToConstant: 34)
         scrollInputHeight!.isActive = true
 
         let bar = NSStackView(views: [field, send])
@@ -791,9 +787,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bar.alignment = .centerY
         bar.translatesAutoresizingMaskIntoConstraints = false
         clip.addSubview(bar)
-        field.widthAnchor.constraint(equalTo: bar.widthAnchor, constant: -52).isActive = true
-        send.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        send.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        field.widthAnchor.constraint(equalTo: bar.widthAnchor, constant: -42).isActive = true
+        send.widthAnchor.constraint(equalToConstant: 34).isActive = true
+        send.heightAnchor.constraint(equalToConstant: 34).isActive = true
 
         NSLayoutConstraint.activate([
             head.topAnchor.constraint(equalTo: clip.topAnchor, constant: 12),
@@ -1718,14 +1714,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let b = sendButton else { return }
         if running {
             if b.identifier?.rawValue != "stop" {
-                b.image = Self.symbol("stop.fill")
+                b.title = "■"
+                b.font = NSFont.systemFont(ofSize: 11, weight: .bold)
                 b.identifier = NSUserInterfaceItemIdentifier("stop")
             }
             b.isEnabled = true
             b.layer?.backgroundColor = blue.cgColor
         } else {
             if b.identifier?.rawValue != "send" {
-                b.image = Self.symbol("arrow.up")
+                b.title = "↑"
+                b.font = NSFont.systemFont(ofSize: 14, weight: .bold)
                 b.identifier = NSUserInterfaceItemIdentifier("send")
             }
             b.isEnabled = connected
@@ -1967,7 +1965,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         inputText.layoutManager?.ensureLayout(for: inputText.textContainer!)
         let nlines = max(1, Int(ceil(inputText.layoutManager!.usedRect(for: inputText.textContainer!).height / 16.5)))
         let lines = min(8, nlines)
-        let H = max(44, 16.5 * CGFloat(lines) + 12)
+        let H = max(34, 16.5 * CGFloat(lines) + 12)
         scrollInputHeight?.constant = H
         // keep the text vertically centered inside the field
         inputText.textContainerInset = NSSize(width: 2, height: max(2, (H - 16.5 * CGFloat(lines)) / 2))

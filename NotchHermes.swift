@@ -41,6 +41,15 @@ final class KeyableWindow: NSWindow {
     override var canBecomeMain: Bool { true }
 }
 
+/// Chat transcript stack: a flipped stack so origin.y = 0 is the TOP.
+/// NSScrollView's clip view uses flipped coordinates; with the default
+/// non-flipped stack, our scroll(to:) math with "height - offset" lands on
+/// the wrong end. Flipped makes scroll(to: .zero) = top and
+/// scroll(to: y: contentHeight - viewportHeight) = bottom, intuitively.
+final class NotchStackView: NSStackView {
+    override var isFlipped: Bool { true }
+}
+
 // MARK: - Manual resize handles (borderless window can't use .resizable without square-corner artifacts)
 
 final class ResizeHandle: NSView {
@@ -706,7 +715,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
-        stack = NSStackView()
+        stack = NotchStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -1947,6 +1956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             btn.alphaValue = shouldShow ? 1 : 0
         }
     }
+
 
     /// Auto-scroll helper: used when new content arrives. Honors `userScrolledUp`
     /// (reading up the transcript during streaming → stay put, pill stays visible).

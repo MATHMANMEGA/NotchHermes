@@ -2,6 +2,15 @@ import AppKit
 import Carbon.HIToolbox
 import SQLite3
 
+// MARK: - Debug
+
+@inline(__always) func debugLog(_ s: String) {
+    let line = "\(Date()) \(s)\n"
+    let path = "/tmp/notchhermes/debug.txt"
+    if let fh = FileHandle(forWritingAtPath: path) { fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); fh.closeFile() }
+    else { try? line.write(toFile: path, atomically: true, encoding: .utf8) }
+}
+
 // MARK: - Keyable borderless window
 
 final class InputTextView: NSTextView {
@@ -92,7 +101,7 @@ extension KeyableWindow {
     }
 }
 
-// MARK: - Data helpers
+// MARK: - Data helpers (SQLite — sidebar fallback + transcript source of truth)
 
 struct SessionInfo {
     let id: String
@@ -105,7 +114,7 @@ func loadSessions() -> [SessionInfo] {
     // Read straight from the sessions DB — no subprocess, no PATH issues.
     let dbPath = NSHomeDirectory() + "/.hermes/state.db"
     let rows = DatabaseHelper.query(dbPath: dbPath,
-        sql: "SELECT id, COALESCE(display_name,''), COALESCE(model,''), started_at FROM sessions ORDER BY started_at DESC LIMIT 20",
+        sql: "SELECT id, COALESCE(display_name,''), COALESCE(model,''), started_at FROM sessions WHERE COALESCE(source,'') NOT IN ('cron','subagent','kanban','tool') ORDER BY started_at DESC LIMIT 20",
         args: [])
     debugLog("loadSessions: \(rows.count) rows from \(dbPath)")
     return rows.compactMap { row in
@@ -130,7 +139,7 @@ func loadSessions() -> [SessionInfo] {
 func loadMessages(sessionID: String) -> [(role: String, text: String)] {
     let dbPath = NSHomeDirectory() + "/.hermes/state.db"
     let db = DatabaseHelper.query(dbPath: dbPath,
-        sql: "SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user','assistant') ORDER BY rowid",
+        sql: "SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user','assistant') AND COALESCE(display_kind,'') <> 'hidden' AND (active = 1 OR compacted = 1) ORDER BY rowid",
         args: [sessionID])
     return db.compactMap { row in
         guard let role = row[0] as? String, let text = row[1] as? String,
@@ -168,65 +177,246 @@ enum DatabaseHelper {
     }
 }
 
-func runCLI(_ q: String, session: String?, model: String?, image: String? = nil) -> (String, Int32) {
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/Users/simonjouanique/.hermes/hermes-agent/venv/bin/hermes")
-    p.arguments = ["chat", "-q", q]
-    if let s = session { p.arguments! += ["--resume", s] }
-    if let img = image { p.arguments! += ["--image", img] }
-    if let m = model, m != "Default" { p.arguments! += ["-m", m] }
-    let pipe = Pipe()
-    p.standardOutput = pipe
-    p.standardError = pipe
-    do { try p.run() } catch { return ("Could not launch hermes CLI: \(error.localizedDescription)", 1) }
-    let data = pipe.fileHandleForReading.readDataToEndOfFile()
-    p.waitUntilExit()
-    var s = String(data: data, encoding: .utf8) ?? "(no output)"
-    if let r = try? NSRegularExpression(pattern: "\u{1B}\\[[0-9;]*m") {
-        s = r.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+// MARK: - Gateway client (JSON-RPC over WebSocket to the Hermes desktop backend)
+
+/// Talks to the same `hermes serve` backend the Hermes desktop app uses:
+/// `ws://127.0.0.1:<port>/api/ws?token=<HERMES_DASHBOARD_SESSION_TOKEN>`.
+/// Port + token are discovered from the running backend process each (re)connect,
+/// so a desktop-app restart is followed transparently.
+final class GatewayClient {
+    struct BackendInfo { let port: Int; let token: String }
+
+    private let queue = DispatchQueue(label: "notchhermes.gateway")
+    private var session: URLSession!
+    private var task: URLSessionWebSocketTask?
+    private var nextId = 1
+    private var pending: [Int: ([String: Any]?) -> Void] = [:]
+    private var reconnectItem: DispatchWorkItem?
+    private var pingTimer: DispatchSourceTimer?
+    private(set) var connected = false
+
+    /// Live event frames — delivered on the main queue.
+    var onEvent: (([String: Any]) -> Void)?
+    /// Fires once per (re)connection after the server's gateway.ready frame — main queue.
+    var onConnected: (() -> Void)?
+    var onDisconnected: (() -> Void)?
+
+    init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        session = URLSession(configuration: cfg)
     }
-    if let boxStart = s.range(of: "╭─") {
-        let core = String(s[boxStart.lowerBound...])
-        var answer: [String] = []
-        for line in core.components(separatedBy: "\n").dropFirst() {
-            let t = line.trimmingCharacters(in: .whitespaces)
-            if t.hasPrefix("╰") { break }
-            if t.hasPrefix("─") { continue }
-            answer.append(t)
+
+    func start() { connect() }
+
+    private func connect() {
+        queue.async { [self] in
+            guard let found = Self.discoverBackend() else {
+                debugLog("gateway: backend not found; will retry")
+                scheduleReconnect()
+                return
+            }
+            debugLog("gateway: connecting to 127.0.0.1:\(found.port)")
+            let url = URL(string: "ws://127.0.0.1:\(found.port)/api/ws?token=\(found.token)")!
+            let t = session.webSocketTask(with: url)
+            task = t
+            t.resume()
+            receiveLoop(t)
         }
-        s = answer.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
-    // Strip reasoning / progress noise: "preparing <tool>" lines, inline "desc  cmd  timing" rows
-    // and anything else that is not part of the final answer inside the ╭─╮ box.
-    var cleaned: [String] = []
-    for raw in s.components(separatedBy: "\n") {
-        var t = raw.trimmingCharacters(in: .whitespaces)
-        if t.isEmpty { continue }
-        // spinner/progress glyphs (⏳, ⚙, ▐ etc.) + "preparing …"
-        if let first = t.first, "⏳⚙◐◓◑◒▖▗▘▝▙▟▛▜⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏✳✢⚯".contains(first) {
-            continue
+
+    private func scheduleReconnect() {
+        queue.async { [self] in
+            guard reconnectItem == nil else { return }
+            let item = DispatchWorkItem { [self] in
+                reconnectItem = nil
+                connect()
+            }
+            reconnectItem = item
+            queue.asyncAfter(deadline: .now() + 3, execute: item)
         }
-        if t.hasPrefix("preparing ") { continue }
-        // inline tool rows: "$ echo hi 0.2s" — a $ command line with a trailing bare timing
-        if t.hasPrefix("$") || t.hasPrefix("▸ $") || t.hasPrefix("• $") { continue }
-        cleaned.append(t)
     }
-    s = cleaned.joined(separator: "\n")
-    return (s, p.terminationStatus)
+
+    private func receiveLoop(_ t: URLSessionWebSocketTask) {
+        t.receive { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(.string(let s)):
+                self.handleFrame(s)
+                if t === self.task { self.receiveLoop(t) }
+            case .success:
+                if t === self.task { self.receiveLoop(t) }
+            case .failure(let e):
+                debugLog("gateway: receive failed: \(e.localizedDescription)")
+                if t === self.task { self.dropConnection() }
+            }
+        }
+    }
+
+    private func handleFrame(_ s: String) {
+        guard let obj = try? JSONSerialization.jsonObject(with: Data(s.utf8)) as? [String: Any] else { return }
+        if let method = obj["method"] as? String, method == "event" {
+            let params = obj["params"] as? [String: Any] ?? [:]
+            let type = params["type"] as? String ?? ""
+            if type == "gateway.ready" {
+                queue.async { [self] in
+                    if !connected {
+                        connected = true
+                        startPing()
+                        debugLog("gateway: connected")
+                        DispatchQueue.main.async { [self] in onConnected?() }
+                    }
+                }
+                return
+            }
+            DispatchQueue.main.async { [self] in onEvent?(params) }
+            return
+        }
+        if let id = obj["id"] as? Int {
+            queue.async { [self] in
+                if let cb = pending.removeValue(forKey: id) {
+                    DispatchQueue.main.async { cb(obj) }
+                }
+            }
+        }
+    }
+
+    private func dropConnection() {
+        queue.async { [self] in
+            task?.cancel(with: .goingAway, reason: nil)
+            task = nil
+            pingTimer?.cancel(); pingTimer = nil
+            let orphans = pending
+            pending.removeAll()
+            for (_, cb) in orphans { DispatchQueue.main.async { cb(nil) } }
+            if connected {
+                connected = false
+                debugLog("gateway: disconnected")
+                DispatchQueue.main.async { [self] in onDisconnected?() }
+            }
+            scheduleReconnect()
+        }
+    }
+
+    private func startPing() {
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + 20, repeating: 20)
+        timer.setEventHandler { [self] in
+            guard let t = task, connected else { return }
+            t.sendPing { [weak self] err in
+                if err != nil { self?.dropConnection() }
+            }
+        }
+        pingTimer = timer
+        timer.resume()
+    }
+
+    /// JSON-RPC request. `completion` receives the whole response frame
+    /// (`["result": …]` and/or `["error": …]`) on the main queue, or nil on failure/timeout.
+    func request(_ method: String, _ params: [String: Any], completion: (([String: Any]?) -> Void)? = nil) {
+        queue.async { [self] in
+            guard let t = task, connected else {
+                if let c = completion { DispatchQueue.main.async { c(nil) } }
+                return
+            }
+            let id = nextId
+            nextId += 1
+            if let c = completion {
+                pending[id] = { frame in c(frame) }
+                queue.asyncAfter(deadline: .now() + 25) { [self] in
+                    if let c = pending.removeValue(forKey: id) {
+                        debugLog("gateway: request timed out: \(method)")
+                        DispatchQueue.main.async { c(nil) }
+                    }
+                }
+            }
+            let frame: [String: Any] = ["jsonrpc": "2.0", "id": id, "method": method, "params": params]
+            guard let data = try? JSONSerialization.data(withJSONObject: frame),
+                  let str = String(data: data, encoding: .utf8) else { return }
+            t.send(.string(str)) { [weak self] err in
+                if let err = err {
+                    debugLog("gateway: send failed \(method): \(err.localizedDescription)")
+                    guard let self else { return }
+                    self.queue.async {
+                        if let c = self.pending.removeValue(forKey: id) { DispatchQueue.main.async { c(nil) } }
+                        self.dropConnection()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Backend discovery
+
+    @discardableResult
+    static func runCmd(_ path: String, _ args: [String]) -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        do { try p.run() } catch { return nil }
+        let d = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func discoverBackend() -> BackendInfo? {
+        // 1) The desktop app's backend registry (canonical PID).
+        var pids: [Int32] = []
+        let ownPath = NSHomeDirectory() + "/Library/Application Support/Hermes/backend-ownership.json"
+        if let data = FileManager.default.contents(atPath: ownPath),
+           let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let arr = obj["backends"] as? [[String: Any]] {
+            pids = arr.compactMap { ($0["pid"] as? Int).map(Int32.init) }
+        }
+        for pid in pids {
+            if let info = backendInfo(pid: pid) { return info }
+        }
+        // 2) Fallback: scan for any live `hermes serve` process.
+        guard let out = runCmd("/bin/ps", ["axeww", "-o", "pid=,command="]) else { return nil }
+        let ns = out as NSString
+        guard let re = try? NSRegularExpression(
+            pattern: "^\\s*(\\d+)\\s+\\S*hermes.*serve.*HERMES_DASHBOARD_SESSION_TOKEN=([A-Za-z0-9_\\-]+)") else { return nil }
+        for line in out.components(separatedBy: "\n").reversed() {
+            if let m = re.firstMatch(in: line, range: NSRange(location: 0, length: (line as NSString).length)),
+               m.numberOfRanges >= 3 {
+                let pidStr = ns.substring(with: m.range(at: 1))
+                let token = ns.substring(with: m.range(at: 2))
+                if let pid = Int32(pidStr), let port = listenPort(pid: pid) {
+                    return BackendInfo(port: port, token: token)
+                }
+            }
+        }
+        return nil
+    }
+
+    static func backendInfo(pid: Int32) -> BackendInfo? {
+        guard let out = runCmd("/bin/ps", ["eww", String(pid)]),
+              out.contains("serve") else { return nil }
+        let ns = out as NSString
+        guard let re = try? NSRegularExpression(pattern: "HERMES_DASHBOARD_SESSION_TOKEN=([A-Za-z0-9_\\-]+)"),
+              let m = re.firstMatch(in: out, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        let token = ns.substring(with: m.range(at: 1))
+        guard let port = listenPort(pid: pid) else { return nil }
+        return BackendInfo(port: port, token: token)
+    }
+
+    static func listenPort(pid: Int32) -> Int? {
+        guard let out = runCmd("/usr/sbin/lsof", ["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-p", String(pid)]) else { return nil }
+        let ns = out as NSString
+        guard let re = try? NSRegularExpression(pattern: ":(\\d+)\\s+\\(LISTEN\\)"),
+              let m = re.firstMatch(in: out, range: NSRange(location: 0, length: ns.length)) else { return nil }
+        return Int(ns.substring(with: m.range(at: 1)))
+    }
 }
 
 // MARK: - App
 
-@inline(__always) func debugLog(_ s: String) {
-    let line = "\(Date()) \(s)\n"
-    let path = "/tmp/notchhermes/debug.txt"
-    if let fh = FileHandle(forWritingAtPath: path) { fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); fh.closeFile() }
-    else { try? line.write(toFile: path, atomically: true, encoding: .utf8) }
-}
-
 final class CatcherView: NSView {
     override func mouseDown(with event: NSEvent) {
-        NSLog("[catcher] mouseDown")
         (NSApp.delegate as? AppDelegate)?.toggle()
     }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -254,12 +444,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var scroll = NSScrollView()
     var stack = NSStackView()
     var inputText = InputTextView()
-    var placeholder = NSTextField()
     var scrollInputHeight: NSLayoutConstraint?
     var sessionList = NSStackView()
     var scrollSessions = NSScrollView()
     var modelPopup = NSPopUpButton()
-    var busy = false
+    var sendButton: NSButton?
     var currentSession: String? = nil
     var sessions: [SessionInfo] = []
     var sidebarView: NSView?
@@ -269,6 +458,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var panelSize = NSSize(width: 580, height: 660)
     var outlineLayer: CALayer?
     var cardFillLayer: CALayer?
+    var pollTimer: Timer? = nil
 
     // Palette — Hermes white/blue
     let blue = NSColor(srgbRed: 0.10, green: 0.35, blue: 0.95, alpha: 1)
@@ -279,6 +469,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let fieldBg = NSColor(srgbRed: 0.955, green: 0.96, blue: 0.975, alpha: 1)
     let bubbleGray = NSColor(srgbRed: 0.945, green: 0.95, blue: 0.965, alpha: 1)
 
+    // Gateway / live-session state
+    let gw = GatewayClient()
+    var connected = false
+    var runtimeSid: String? = nil          // live UI session id the backend keys events by
+    var currentStoredId: String? = nil     // stored (DB) id runtimeSid maps to; "__new__" = created but unlisted
+    var pickedStoredId: String? = nil      // explicit sidebar pick (sticky)
+    var newDraft = false                  // "＋ New" pressed: next send creates a fresh session
+    var justCreated = false                // created session awaiting its first submit (blocks auto-follow)
+    var followBusy = false
+    var lastAutoFollowAt = Date.distantPast
+    var lastSessionsRefresh = Date.distantPast
+    var sessionsRefreshPending = false
+    var running = false
+    var waitingForInput = false
+    var waitingForApproval = false
+    var lastToolName: String? = nil
+    var inflightText = ""
+    var deltaCount = 0
+    var refreshingTranscript = false
+    var streamingWrap: NSView? = nil
+    var streamingField: NSTextField? = nil
+    var statusRow: NSView? = nil
+    var statusLabel: NSTextField? = nil
+    var approvalCard: NSView? = nil
+    var pendingApproval: [String: Any]? = nil
+    var statusFlashText: String? = nil
+    var statusFlashUntil = Date.distantPast
+
     func applicationDidFinishLaunching(_ n: Notification) {
         statusItem.button?.title = "▲"
         statusItem.button?.font = NSFont.systemFont(ofSize: 11)
@@ -287,8 +505,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.menu = nil
         NSApp.setActivationPolicy(.accessory)
         DispatchQueue.main.async { [weak self] in
-            self?.buildWindow()
-            self?.registerHotkey()
+            guard let self else { return }
+            self.buildWindow()
+            self.registerHotkey()
+            self.gw.onEvent = { [weak self] p in self?.handleGatewayEvent(p) }
+            self.gw.onConnected = { [weak self] in self?.handleGatewayConnected() }
+            self.gw.onDisconnected = { [weak self] in self?.handleGatewayDisconnected() }
+            self.gw.start()
+            self.pollTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
+                self?.pollActiveSessions()
+            }
         }
     }
 
@@ -309,14 +535,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.level = .floating
         w.backgroundColor = .clear
         w.isMovableByWindowBackground = true
-        w.hasShadow = false
+        w.hasShadow = true   // native macOS soft shadow around the rounded card
         w.appearance = NSAppearance(named: .aqua)
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.isOpaque = false   // allow true transparency outside the rounded card
         w.minSize = NSSize(width: 460, height: 500)
         w.delegate = self
 
-        // Root: drop-shadow carrier (NOT masked) — transparent background
+        // Root: transparent shadow carrier
         let root = NSView()
         root.wantsLayer = true
         root.layer?.backgroundColor = NSColor.clear.cgColor
@@ -325,10 +551,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let rl = root.layer!
         rl.backgroundColor = NSColor.clear.cgColor
 
-        // Outline: drawn directly on the clip card layer as a 1pt black border.
-        // CALayer strokes borderWidth uniformly along rounded corners, and being ON the
-        // visible card layer it can't be hidden by other layers (the previous sublayer
-        // approach sat under the opaque card and vanished).
         outlineLayer = nil
         cardFillLayer = nil
 
@@ -351,7 +573,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clip.trailingAnchor.constraint(equalTo: root.trailingAnchor),
         ])
 
-        // Invisible resize handles along the edges (1px border won't give us resize)
+        // Invisible resize handles along the edges
         for (edge, w, h, x, y) in [
             (ResizeHandle.Edge.left, 6.0, 9999.0, 0.0, 0.0),
             (ResizeHandle.Edge.right, 6.0, 9999.0, -6.0, 0.0),
@@ -398,6 +620,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sessionList.alignment = .leading
         sessionList.spacing = 1
         sessionList.edgeInsets = NSEdgeInsets(top: 2, left: 8, bottom: 8, right: 8)
+
         scrollSessions = NSScrollView()
         scrollSessions.translatesAutoresizingMaskIntoConstraints = false
         scrollSessions.hasVerticalScroller = true
@@ -497,15 +720,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sep2.layer!.backgroundColor = hairline.cgColor
         clip.addSubview(sep2)
 
-        // Input bar: rounded field container with a multiline text view
-        let send = NSButton(title: "↑", target: self, action: #selector(sendClicked))
+        // Input bar: field + square send button, BOTH 44pt tall.
+        let send = NSButton()
         send.isBordered = false
-        send.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        send.target = self
+        send.action = #selector(sendClicked)
+        send.image = Self.symbol("arrow.up")
+        send.imagePosition = .imageOnly
+        send.imageScaling = .scaleProportionallyUpOrDown
         send.contentTintColor = .white
+        send.identifier = NSUserInterfaceItemIdentifier("send")
         send.wantsLayer = true
         send.layer!.backgroundColor = blue.cgColor
-        send.layer!.cornerRadius = 14
+        send.layer!.cornerRadius = 12
         send.layer!.cornerCurve = .continuous
+        sendButton = send
+
         let field = NSView()
         field.wantsLayer = true
         field.translatesAutoresizingMaskIntoConstraints = false
@@ -522,15 +752,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollInput.autohidesScrollers = true
         scrollInput.drawsBackground = false
         let tv = InputTextView()
-        tv.onMouseDown = { [weak self] in self?.placeholder.isHidden = true }
-        // dropped image file → insert a MEDIA: token the send path understands
+        // dropped image file → attach via gateway on send
         tv.onImageDrop = { [weak self] path in
             guard let self else { return }
             var s = self.inputText.string
             if !s.isEmpty && !s.hasSuffix(" ") { s += " " }
             s += "MEDIA:\(path) "
             self.inputText.string = s
-            self.placeholder.isHidden = true
             self.growInput()
         }
         tv.isRichText = false
@@ -542,39 +770,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tv.minSize = NSSize(width: 0, height: 20)
         tv.maxSize = NSSize(width: 4000, height: 4000)
         tv.isVerticallyResizable = true
-        tv.autoresizingMask = [.width, .height]   // track scroll-view size BOTH ways: never left at 0×0
+        tv.autoresizingMask = [.width, .height]
         tv.textContainer?.widthTracksTextView = true
-        tv.textContainerInset = NSSize(width: 2, height: 6)
+        tv.textContainerInset = NSSize(width: 2, height: 13)
         tv.delegate = self
         tv.string = ""
-        tv.frame = NSRect(x: 0, y: 0, width: 280, height: 50)   // sane starting frame; autoresize keeps it in sync
+        tv.frame = NSRect(x: 0, y: 0, width: 280, height: 50)
         scrollInput.documentView = tv
-        let ph = NSTextField(labelWithString: "What are we building?")
-        ph.font = NSFont.systemFont(ofSize: 13)
-        ph.textColor = NSColor.placeholderTextColor
-        ph.isEditable = false
-        ph.isSelectable = false
-        ph.translatesAutoresizingMaskIntoConstraints = false
-        field.addSubview(ph)
-        field.addSubview(scrollInput)   // text view on top: label behind is only a placeholder
-        scrollInput.topAnchor.constraint(equalTo: field.topAnchor, constant: 2).isActive = true
-        scrollInput.leadingAnchor.constraint(equalTo: field.leadingAnchor, constant: 10).isActive = true
-        scrollInput.trailingAnchor.constraint(equalTo: field.trailingAnchor, constant: -10).isActive = true
-        scrollInput.bottomAnchor.constraint(equalTo: field.bottomAnchor, constant: -2).isActive = true
-        ph.topAnchor.constraint(equalTo: field.topAnchor, constant: 9).isActive = true
-        ph.leadingAnchor.constraint(equalTo: field.leadingAnchor, constant: 13).isActive = true
+        field.addSubview(scrollInput)
+        scrollInput.topAnchor.constraint(equalTo: field.topAnchor).isActive = true
+        scrollInput.leadingAnchor.constraint(equalTo: field.leadingAnchor).isActive = true
+        scrollInput.trailingAnchor.constraint(equalTo: field.trailingAnchor).isActive = true
+        scrollInput.bottomAnchor.constraint(equalTo: field.bottomAnchor).isActive = true
         inputText = tv
-        placeholder = ph
-        scrollInputHeight = scrollInput.heightAnchor.constraint(equalToConstant: 54)
+        scrollInputHeight = scrollInput.heightAnchor.constraint(equalToConstant: 44)
         scrollInputHeight!.isActive = true
 
         let bar = NSStackView(views: [field, send])
         bar.spacing = 8
+        bar.alignment = .centerY
         bar.translatesAutoresizingMaskIntoConstraints = false
         clip.addSubview(bar)
-        field.widthAnchor.constraint(equalTo: bar.widthAnchor, constant: -50).isActive = true
-        send.widthAnchor.constraint(equalToConstant: 42).isActive = true
-        send.heightAnchor.constraint(equalToConstant: 42).isActive = true
+        field.widthAnchor.constraint(equalTo: bar.widthAnchor, constant: -52).isActive = true
+        send.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        send.heightAnchor.constraint(equalToConstant: 44).isActive = true
 
         NSLayoutConstraint.activate([
             head.topAnchor.constraint(equalTo: clip.topAnchor, constant: 12),
@@ -599,9 +818,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         w.initialFirstResponder = inputText
         window = w
-        refreshSessions()
+        rebuildSidebar(sqliteSessions: loadSessions())
         showEmptyPlaceholder()
         buildNotchCatcher()
+        updateSendButton()
     }
 
     // MARK: Empty-state placeholder (logo + wordmark, centered)
@@ -632,7 +852,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stackV.centerYAnchor.constraint(equalTo: v.centerYAnchor, constant: -40),
         ])
         scroll.documentView = stack
-        // insert as first (only) item of the chat stack
         stack.addArrangedSubview(v)
         v.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         v.heightAnchor.constraint(equalToConstant: 380).isActive = true
@@ -652,7 +871,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func buildNotchCatcher() {
         guard let screen = NSScreen.main else { return }
-        // Notch geometry: centered on screen top, roughly 185x32 pt (13" MacBook Pro/Air)
         let f = screen.frame
         let notchW: CGFloat = 200, notchH: CGFloat = 34
         let notchRect = NSRect(x: f.midX - notchW/2, y: f.maxY - notchH, width: notchW, height: notchH)
@@ -661,7 +879,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         nw.isReleasedWhenClosed = false
-        nw.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))  // above menu bar, below screen saver
+        nw.level = NSWindow.Level(rawValue: Int(CGShieldingWindowLevel()))
         nw.backgroundColor = .clear
         nw.isOpaque = false
         nw.hasShadow = false
@@ -707,10 +925,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         CATransaction.commit()
     }
 
+    /// Rebuild the sidebar from whatever the freshest session list is (RPC when connected, SQLite otherwise).
     func refreshSessions() {
-        for v in sessionList.arrangedSubviews { sessionList.removeArrangedSubview(v); v.removeFromSuperview() }
+        if gw.connected {
+            gw.request("session.list", ["limit": 20]) { [weak self] frame in
+                guard let self else { return }
+                if let res = frame?["result"] as? [String: Any],
+                   let rows = res["sessions"] as? [[String: Any]] {
+                    let fmt = DateFormatter()
+                    fmt.dateFormat = "HH:mm"
+                    self.sessions = rows.compactMap { row in
+                        guard let id = row["id"] as? String, !id.isEmpty else { return nil }
+                        var title = row["title"] as? String ?? ""
+                        if title.isEmpty {
+                            let pv = row["preview"] as? String ?? ""
+                            title = pv.isEmpty ? "Untitled" : String(pv.prefix(24)) + "…"
+                        }
+                        if title.count > 26 { title = String(title.prefix(26)) + "…" }
+                        let ts = row["started_at"] as? Double ?? 0
+                        return SessionInfo(id: id, title: title, preview: row["preview"] as? String ?? "",
+                                           lastActive: ts > 0 ? fmt.string(from: Date(timeIntervalSince1970: ts)) : "")
+                    }
+                    self.rebuildSidebar(sqliteSessions: nil)
+                    self.autoFollowIfNeeded(rows)
+                } else {
+                    self.refreshSessionsSQLite()
+                }
+            }
+        } else {
+            refreshSessionsSQLite()
+        }
+    }
+
+    func refreshSessionsSQLite() {
         sessions = loadSessions()
-        debugLog("refreshSessions: \(sessions.count) sessions, list frame=\(sessionList.frame) scrollFrame=\(scrollSessions.frame)")
+        rebuildSidebar(sqliteSessions: nil)
+    }
+
+    func rebuildSidebar(sqliteSessions: [SessionInfo]?) {
+        if let s = sqliteSessions { sessions = s }
+        for v in sessionList.arrangedSubviews { sessionList.removeArrangedSubview(v); v.removeFromSuperview() }
         if sessions.isEmpty {
             let none = NSTextField(labelWithString: "No sessions yet")
             none.font = NSFont.systemFont(ofSize: 11)
@@ -736,24 +990,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc func sessionPicked(_ sender: SessionRow) {
-        currentSession = sender.info.id
-        for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
-        emptyPlaceholder = nil
-        let msgs = loadMessages(sessionID: sender.info.id)
-        if msgs.isEmpty {
-            showEmptyPlaceholder()   // empty stored chat → show logo instead of text
+    /// Auto-follow: with no explicit pick, attach to the most recent session so
+    /// conversations started in the Hermes app show up here live. Skipped while
+    /// a turn is running or a just-created draft awaits its first message.
+    func autoFollowIfNeeded(_ rows: [[String: Any]]) {
+        guard pickedStoredId == nil, !newDraft, !justCreated, !followBusy,
+              let top = rows.first,
+              let topId = top["id"] as? String, !topId.isEmpty else { return }
+        if runtimeSid == nil || currentStoredId == nil || (topId != currentStoredId && !running) {
+            guard Date().timeIntervalSince(lastAutoFollowAt) > 3 else { return }
+            lastAutoFollowAt = Date()
+            debugLog("autoFollow: attaching to \(topId)")
+            resumeStored(topId)
         }
-        for m in msgs { addBubble(m.text, role: m.role) }
-        scrollToDate()
-        window?.makeFirstResponder(inputText)
+    }
+
+    @objc func sessionPicked(_ sender: SessionRow) {
+        pickedStoredId = sender.info.id
+        newDraft = false
+        runtimeSid = nil
+        currentStoredId = sender.info.id
+        running = false
+        waitingForInput = false
+        waitingForApproval = false
+        inflightText = ""
+        pendingApproval = nil
+        removeStreamingBubble()
+        if gw.connected {
+            resumeStored(sender.info.id)
+        } else {
+            rerenderTranscript()
+            window?.makeFirstResponder(inputText)
+        }
     }
 
     @objc func newSession() {
-        currentSession = nil
-        for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
-        emptyPlaceholder = nil
-        showEmptyPlaceholder()
+        pickedStoredId = nil
+        newDraft = true
+        justCreated = false
+        runtimeSid = nil
+        currentStoredId = nil
+        running = false
+        waitingForInput = false
+        waitingForApproval = false
+        inflightText = ""
+        pendingApproval = nil
+        removeStreamingBubble()
+        renderTranscript([])
         window?.makeFirstResponder(inputText)
     }
 
@@ -762,11 +1045,379 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return (t == nil || t == "Default") ? nil : t
     }
 
+    // MARK: Gateway wiring
+
+    func handleGatewayConnected() {
+        connected = true
+        runtimeSid = nil
+        currentStoredId = nil
+        lastAutoFollowAt = Date.distantPast
+        updateSendButton()
+        refreshSessions()
+    }
+
+    func handleGatewayDisconnected() {
+        connected = false
+        running = false
+        waitingForInput = false
+        lastToolName = nil
+        inflightText = ""
+        removeStreamingBubble()
+        updateStatusRow()
+        updateSendButton()
+        refreshSessions()
+    }
+
+    func handleGatewayEvent(_ params: [String: Any]) {
+        let type = params["type"] as? String ?? ""
+        let sid = params["session_id"] as? String ?? ""
+        let payload = params["payload"] as? [String: Any] ?? [:]
+        let isMine = (sid == runtimeSid) || runtimeSid == nil
+        switch type {
+        case "sessions.changed":
+            scheduleSessionsRefresh()
+        case "message.start":
+            guard isMine else { return }
+            running = true
+            lastToolName = nil
+            waitingForInput = false
+            inflightText = ""
+            deltaCount = 0
+            removeStreamingBubble()
+            updateStatusRow()
+            rerenderTranscript()
+        case "message.delta":
+            guard isMine else { return }
+            running = true
+            if let t = payload["text"] as? String {
+                inflightText += t
+                deltaCount += 1
+                updateStreamingBubble()
+            }
+            updateStatusRow()
+        case "message.interim":
+            guard isMine else { return }
+            if let t = payload["text"] as? String, !t.isEmpty {
+                // sealed commentary segment: start a fresh streaming segment
+                removeStreamingBubble()
+                inflightText = t
+                updateStreamingBubble()
+            }
+        case "message.complete":
+            guard isMine else { return }
+            running = false
+            lastToolName = nil
+            waitingForInput = false
+            removeStreamingBubble()
+            updateStatusRow()
+            rerenderTranscript(delay: 0.3)
+            scheduleSessionsRefresh()
+        case "tool.start":
+            guard isMine else { return }
+            lastToolName = payload["name"] as? String
+            updateStatusRow()
+        case "tool.complete":
+            guard isMine else { return }
+            lastToolName = nil
+            updateStatusRow()
+        case "approval.request":
+            guard isMine else { return }
+            waitingForApproval = true
+            showApprovalCard(payload)
+            updateStatusRow()
+        default:
+            guard isMine else { return }
+            if type.hasSuffix(".request") {
+                waitingForInput = true
+                updateStatusRow()
+            } else if type.hasSuffix(".expire") {
+                waitingForInput = false
+                updateStatusRow()
+            }
+        }
+    }
+
+    /// Debounced sessions refresh: the backend broadcasts sessions.changed up to every ~2s
+    /// while a streaming turn writes to the DB; coalesce to avoid sidebar churn.
+    func scheduleSessionsRefresh() {
+        let now = Date()
+        let since = now.timeIntervalSince(lastSessionsRefresh)
+        if since >= 2.5 {
+            lastSessionsRefresh = now
+            refreshSessions()
+        } else if !sessionsRefreshPending {
+            sessionsRefreshPending = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + (2.5 - since)) { [weak self] in
+                guard let self else { return }
+                self.sessionsRefreshPending = false
+                self.lastSessionsRefresh = Date()
+                self.refreshSessions()
+            }
+        }
+    }
+
+    /// Safety net between events: maps runtime sid → stored id, syncs the running flag,
+    /// and re-attaches if the backend reaped our session.
+    func pollActiveSessions() {
+        guard gw.connected else { return }
+        gw.request("session.active_list", [:]) { [weak self] frame in
+            guard let self else { return }
+            guard let res = frame?["result"] as? [String: Any],
+                  let rows = res["sessions"] as? [[String: Any]] else { return }
+            guard let sid = self.runtimeSid else {
+                self.refreshSessions()   // triggers auto-follow when idle
+                return
+            }
+            // If an approval card is up but was answered elsewhere (Hermes app),
+            // no event fires — poll the pending queue and dismiss when it drains.
+            if self.waitingForApproval {
+                self.gw.request("approval.pending", ["session_id": sid]) { [weak self] frame in
+                    guard let self, self.waitingForApproval else { return }
+                    let list = (frame?["result"] as? [String: Any])?["approvals"] as? [[String: Any]]
+                    if let list, list.isEmpty {
+                        debugLog("poll: approval queue drained (answered elsewhere); dismissing card")
+                        self.pendingApproval = nil
+                        self.waitingForApproval = false
+                        self.removeApprovalCard()
+                        self.updateStatusRow()
+                    } else if let list, let next = list.first {
+                        self.showApprovalCard(next)   // queue moved on to the next request
+                    }
+                }
+            }
+            if let row = rows.first(where: { $0["id"] as? String == sid }) {
+                if let key = row["session_key"] as? String, !key.isEmpty, key != self.currentStoredId {
+                    self.currentStoredId = key
+                }
+                let st = row["status"] as? String ?? ""
+                let nowRunning = (st == "working" || st == "waiting" || st == "starting")
+                if nowRunning != self.running {
+                    self.running = nowRunning
+                    if !nowRunning {
+                        self.inflightText = ""
+                        self.removeStreamingBubble()
+                        self.rerenderTranscript()
+                    }
+                    self.updateStatusRow()
+                }
+            } else {
+                debugLog("poll: runtime session \(sid) gone; re-attaching")
+                self.runtimeSid = nil
+                self.currentStoredId = nil
+                self.running = false
+                self.updateStatusRow()
+                self.refreshSessions()
+            }
+        }
+    }
+
+    // MARK: Session attach / create
+
+    func resumeStored(_ stored: String, onDone: (() -> Void)? = nil) {
+        guard !followBusy else {
+            // wait for the in-flight attach, then retry once
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                self?.resumeStored(stored, onDone: onDone)
+            }
+            return
+        }
+        followBusy = true
+        justCreated = false
+        gw.request("session.resume", ["session_id": stored, "omit_messages": true]) { [weak self] frame in
+            guard let self else { return }
+            self.followBusy = false
+            if let res = frame?["result"] as? [String: Any], let sid = res["session_id"] as? String {
+                self.runtimeSid = sid
+                self.currentStoredId = (res["resumed"] as? String) ?? stored
+                let st = res["status"] as? String ?? ""
+                self.running = (res["running"] as? Bool) ?? (st == "working" || st == "waiting")
+                if let ap = res["pending_approval"] as? [String: Any] {
+                    self.waitingForApproval = true
+                    self.showApprovalCard(ap)
+                } else {
+                    self.waitingForApproval = false
+                }
+                debugLog("resume: \(stored) → sid \(sid), status \(st), running \(self.running)")
+                self.rerenderTranscript()
+                self.updateStatusRow()
+                self.updateSendButton()
+                onDone?()
+            } else {
+                let errDesc = frame.flatMap { ($0["error"] as? [String: Any]).map { String(describing: $0) } } ?? "nil"
+                debugLog("resume failed for \(stored): \(errDesc)")
+                self.runtimeSid = nil
+                self.currentStoredId = nil
+                if self.pickedStoredId == stored {
+                    self.pickedStoredId = nil
+                }
+                self.refreshSessions()
+                onDone?()
+            }
+        }
+    }
+
+    func createRuntime(_ done: @escaping () -> Void) {
+        var params: [String: Any] = ["source": "desktop", "cwd": NSHomeDirectory()]
+        if let m = selectedModel { params["model"] = m }
+        gw.request("session.create", params) { [weak self] frame in
+            guard let self else { return }
+            if let res = frame?["result"] as? [String: Any], let sid = res["session_id"] as? String {
+                self.runtimeSid = sid
+                self.currentStoredId = "__new__"
+                self.newDraft = false
+                self.justCreated = true
+                debugLog("create: new session sid \(sid)")
+            }
+            done()
+        }
+    }
+
+    /// Make sure a runtime session exists before sending. Order of preference:
+    /// existing runtime → explicit sidebar pick → currently-followed session → most recent → create new.
+    func ensureRuntime(_ done: @escaping () -> Void) {
+        if newDraft {
+            createRuntime(done)
+            return
+        }
+        if runtimeSid != nil {
+            done()
+            return
+        }
+        let afterResume: (Bool) -> Void = { [weak self] ok in
+            guard let self else { return }
+            if ok && self.runtimeSid != nil { done() } else { self.createRuntime(done) }
+        }
+        if let picked = pickedStoredId {
+            resumeStored(picked) { [weak self] in afterResume(self?.runtimeSid != nil) }
+            return
+        }
+        if let cur = currentStoredId, cur != "__new__" {
+            resumeStored(cur) { [weak self] in afterResume(self?.runtimeSid != nil) }
+            return
+        }
+        if let top = sessions.first?.id {
+            resumeStored(top) { [weak self] in afterResume(self?.runtimeSid != nil) }
+            return
+        }
+        createRuntime(done)
+    }
+
+    // MARK: Sending / stop
+
+    @objc func sendClicked() {
+        if running {
+            if let sid = runtimeSid {
+                debugLog("interrupt \(sid)")
+                gw.request("session.interrupt", ["session_id": sid])
+            }
+            return
+        }
+        send()
+    }
+
+    func send() {
+        guard connected else {
+            flashStatus("Open the Hermes app to chat")
+            return
+        }
+        let raw = inputText.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return }
+        // Split the message into prose and an attached image path (MEDIA:token or bare path).
+        let (q, imgPaths) = extractImagePaths(raw)
+        let image = imgPaths.first
+        let prose = q.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prose.isEmpty || image != nil else { return }
+        clearPlaceholderIfPresent()
+        inputText.string = ""
+        growInput()
+        addBubble(raw, role: "user")
+        lastSentOptimistic = raw
+        running = true
+        lastToolName = nil
+        inflightText = ""
+        deltaCount = 0
+        updateStatusRow()
+        let text = prose.isEmpty ? "Describe the attached image." : prose
+        ensureRuntime { [weak self] in
+            guard let self, let sid = self.runtimeSid else { return }
+            let submit: () -> Void = { [weak self] in
+                guard let self else { return }
+                self.justCreated = false
+                self.gw.request("prompt.submit", ["session_id": sid, "text": text, "queued": true]) { [weak self] frame in
+                    guard let self else { return }
+                    if let err = frame?["error"] as? [String: Any] {
+                        debugLog("submit error: \(err)")
+                        self.addBubble("⚠️ \(err["message"] ?? "send failed")", role: "assistant", muted: true)
+                        self.running = false
+                        self.updateStatusRow()
+                    }
+                    // success: message.start / message.delta events drive the rest
+                }
+            }
+            if let image = image {
+                self.gw.request("image.attach", ["session_id": sid, "path": image]) { _ in submit() }
+            } else {
+                submit()
+            }
+        }
+    }
+
+    // MARK: Transcript rendering
+
+    func rerenderTranscript(delay: Double = 0) {
+        if delay > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, self.running == false || delay > 0 else { return }
+                self.rerenderTranscriptNow()
+            }
+            return
+        }
+        rerenderTranscriptNow()
+    }
+
+    private func rerenderTranscriptNow() {
+        refreshingTranscript = true
+        removeStreamingBubble()
+        let stored = currentStoredId
+        if let stored = stored, stored != "__new__" {
+            renderTranscript(loadMessages(sessionID: stored))
+        } else if newDraft {
+            renderTranscript([])
+        } else {
+            // created but not yet listed in the DB: keep what we know optimistically
+            var msgs: [(role: String, text: String)] = []
+            if let last = lastSentOptimistic { msgs.append((role: "user", text: last)) }
+            renderTranscript(msgs)
+        }
+        refreshingTranscript = false
+        if running && !inflightText.isEmpty {
+            updateStreamingBubble()
+        }
+    }
+
+    var lastSentOptimistic: String? = nil
+
+    func renderTranscript(_ msgs: [(role: String, text: String)]) {
+        for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
+        emptyPlaceholder = nil
+        statusRow?.removeFromSuperview(); statusRow = nil
+        approvalCard?.removeFromSuperview(); approvalCard = nil
+        if msgs.isEmpty {
+            showEmptyPlaceholder()
+        } else {
+            for m in msgs.suffix(150) {
+                addBubble(m.text, role: m.role)
+            }
+        }
+        if waitingForApproval, let p = pendingApproval {
+            showApprovalCard(p)
+        }
+        updateStatusRow()
+        scrollToDate()
+    }
+
     // MARK: Bubbles
 
-    // Render markdown-ish assistant output: bold/italic/code/links via
-    // NSAttributedString(markdown:) plus a small LaTeX-macro → unicode pass so
-    // math like \sqrt{2} or x^2 shows as √2, x² instead of raw TeX.
     func renderMessage(_ raw: String, font: NSFont, color: NSColor) -> NSAttributedString {
         var s = raw
         let math: [(String, String)] = [
@@ -779,9 +1430,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("_{2}", "₂"), ("_{3}", "₃"),
         ]
         for (tex, uni) in math { s = s.replacingOccurrences(of: tex, with: uni) }
-        // strip leftover TeX braces: \sqrt{x} → √x handled above leaves "√{x}"
         s = s.replacingOccurrences(of: "\\{", with: "{").replacingOccurrences(of: "\\}", with: "}")
-        // drop inline math delimiters so content between $…$ is parsed as markdown
         s = s.replacingOccurrences(of: "$", with: "")
         do {
             let md = try NSAttributedString(markdown: s,
@@ -790,25 +1439,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let out = NSMutableAttributedString(attributedString: md)
             let mono = NSFont.monospacedSystemFont(ofSize: font.pointSize - 0.5, weight: .regular)
             let codeBg = NSColor.black.withAlphaComponent(0.07)
-            // keep code spans distinct: markdown parser emits NSTextView's code attr as .markdownInlineCode? —
-            // on this OS the attr key is unavailable, so detect code runs via the source-representation-adjacent
-            // heuristic: runs with monospace already, otherwise leave default
             let full = NSRange(location: 0, length: out.length)
             out.enumerateAttribute(.font, in: full) { v, r, _ in
                 if let f = v as? NSFont, f.fontName.contains("Courier") || f.fontName.contains("Mono") {
                     out.addAttributes([.font: mono, .backgroundColor: codeBg], range: r)
                 }
             }
+            out.addAttribute(.foregroundColor, value: color, range: full)
             return out
         } catch {
-            let out = NSMutableAttributedString(string: raw, attributes: [.font: font, .foregroundColor: color])
-            return out
+            return NSAttributedString(string: raw, attributes: [.font: font, .foregroundColor: color])
         }
     }
 
-    // Extract embedded image paths from a message: "MEDIA:/abs/path.png" or bare
-    // absolute paths ending in an image extension that exist on disk.
-    // Returns the text with those tokens removed plus the valid paths.
     func extractImagePaths(_ text: String) -> (String, [String]) {
         guard let re = try? NSRegularExpression(
             pattern: "(?:MEDIA:)?(/(?:Users|private|tmp)/[^\\s\\)\\]\\\"']+\\.(?:png|jpe?g|gif|webp|heic|tiff))",
@@ -836,7 +1479,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func addBubble(_ text: String, role: String, muted: Bool = false) {
         let baseFont = NSFont.systemFont(ofSize: 12.5)
         let textColor = muted ? subText : ink
-        // Pull embedded images out first; render only the remaining prose.
         let (displayText, imagePaths) = extractImagePaths(text)
         let hasText = !displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
@@ -859,7 +1501,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             l.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
         }
 
-        // Text (if any prose survives image extraction)
         var tf: NSTextField?
         if hasText {
             let t = NSTextField(wrappingLabelWithString: "")
@@ -868,7 +1509,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             t.textColor = textColor
             t.translatesAutoresizingMaskIntoConstraints = false
             t.isEditable = false
-            t.isSelectable = false   // clicking must not re-layout the label (selection strips attributed formatting)
+            t.isSelectable = false
             t.lineBreakMode = .byWordWrapping
             t.cell?.truncatesLastVisibleLine = false
             t.cell?.usesSingleLineMode = false
@@ -883,7 +1524,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             tf = t
         }
 
-        // Image views stacked below the text (or alone when the message is image-only)
         var images: [NSImageView] = []
         for p in imagePaths {
             guard let img = NSImage(contentsOfFile: p) else { continue }
@@ -896,7 +1536,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             iv.layer!.cornerCurve = .continuous
             iv.layer!.masksToBounds = true
             bubble.addSubview(iv)
-            // deterministic fit: never wider than 308pt or taller than 240pt, no upscale
             let k = min(1, 308 / max(1, img.size.width), 240 / max(1, img.size.height))
             iv.widthAnchor.constraint(equalToConstant: img.size.width * k).isActive = true
             iv.heightAnchor.constraint(equalToConstant: img.size.height * k).isActive = true
@@ -904,12 +1543,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             images.append(iv)
         }
         if !images.isEmpty {
-            // fixed bubble width so images never overflow the rounded corners
             bubble.widthAnchor.constraint(equalToConstant: 334).isActive = true
         }
-        // vertical chain: text → images → bubble bottom
         var prevAnchor = hasText ? tf!.bottomAnchor : bubble.topAnchor
-        var gap: CGFloat = hasText ? 9 : 9
+        var gap: CGFloat = 9
         for iv in images {
             iv.topAnchor.constraint(equalTo: prevAnchor, constant: gap).isActive = true
             prevAnchor = iv.bottomAnchor
@@ -922,7 +1559,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wrap.alignment = .lastBaseline
         let leftSpacer = NSView(); leftSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
         let rightSpacer = NSView(); rightSpacer.setContentHuggingPriority(.init(1), for: .horizontal)
-        // messaging-app layout: user messages hug the RIGHT edge, assistant on the LEFT
         if role == "user" {
             wrap.addArrangedSubview(leftSpacer)
             wrap.addArrangedSubview(bubble)
@@ -935,10 +1571,311 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wrap.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(wrap)
         wrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        // cap bubble width
         bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
         scrollToDate()
     }
+
+    // MARK: Streaming bubble (live deltas)
+
+    func removeStreamingBubble() {
+        if let w = streamingWrap {
+            stack.removeArrangedSubview(w)
+            w.removeFromSuperview()
+        }
+        streamingWrap = nil
+        streamingField = nil
+    }
+
+    func updateStreamingBubble() {
+        guard !refreshingTranscript else { return }
+        if streamingWrap == nil {
+            clearPlaceholderIfPresent()
+            let baseFont = NSFont.systemFont(ofSize: 12.5)
+            let bubble = NSView()
+            bubble.wantsLayer = true
+            bubble.translatesAutoresizingMaskIntoConstraints = false
+            let l = bubble.layer!
+            l.cornerRadius = 14
+            l.cornerCurve = .continuous
+            l.masksToBounds = true
+            l.backgroundColor = bubbleGray.cgColor
+            l.borderWidth = 1
+            l.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
+            let t = NSTextField(wrappingLabelWithString: "")
+            t.font = baseFont
+            t.textColor = ink
+            t.translatesAutoresizingMaskIntoConstraints = false
+            t.isEditable = false
+            t.isSelectable = false
+            t.lineBreakMode = .byWordWrapping
+            t.cell?.truncatesLastVisibleLine = false
+            t.cell?.usesSingleLineMode = false
+            t.drawsBackground = false
+            t.isBordered = false
+            bubble.addSubview(t)
+            NSLayoutConstraint.activate([
+                t.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 9),
+                t.leadingAnchor.constraint(equalTo: bubble.leadingAnchor, constant: 13),
+                t.trailingAnchor.constraint(equalTo: bubble.trailingAnchor, constant: -13),
+                t.bottomAnchor.constraint(equalTo: bubble.bottomAnchor, constant: -9),
+            ])
+            let wrap = NSStackView(views: [bubble])
+            wrap.orientation = .horizontal
+            wrap.alignment = .lastBaseline
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            stack.addArrangedSubview(wrap)
+            wrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            bubble.leadingAnchor.constraint(equalTo: wrap.leadingAnchor).isActive = true
+            bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+            streamingWrap = wrap
+            streamingField = t
+        }
+        // re-render the accumulated stream; throttle markdown re-parsing on very long streams
+        let heavy = inflightText.count > 2000 && (deltaCount % 8) != 0
+        if !heavy {
+            let txt = inflightText.isEmpty ? "…" : inflightText
+            streamingField?.attributedStringValue = renderMessage(txt, font: NSFont.systemFont(ofSize: 12.5), color: ink)
+            scrollToDate()
+        }
+    }
+
+    // MARK: Status row (thinking / running tool / waiting)
+
+    func flashStatus(_ t: String) {
+        statusFlashText = t
+        statusFlashUntil = Date().addingTimeInterval(2.5)
+        updateStatusRow()
+    }
+
+    func updateStatusRow() {
+        let text: String?
+        if running {
+            if waitingForApproval { text = "Waiting for your approval…" }
+            else if let tool = lastToolName { text = "Running \(friendlyTool(tool))…" }
+            else if waitingForInput { text = "Waiting for a reply in the Hermes app…" }
+            else { text = "Thinking…" }
+        } else if Date() < statusFlashUntil {
+            text = statusFlashText
+        } else {
+            text = nil
+        }
+        if let t = text, !t.isEmpty {
+            if statusRow == nil {
+                let sp = NSProgressIndicator()
+                sp.controlSize = .small
+                sp.style = .spinning
+                sp.isDisplayedWhenStopped = false
+                sp.startAnimation(nil)
+                sp.translatesAutoresizingMaskIntoConstraints = false
+                let lbl = NSTextField(labelWithString: "")
+                lbl.font = NSFont.systemFont(ofSize: 11)
+                lbl.textColor = subText
+                lbl.translatesAutoresizingMaskIntoConstraints = false
+                let row = NSStackView(views: [sp, lbl])
+                row.orientation = .horizontal
+                row.spacing = 6
+                row.alignment = .centerY
+                row.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+                statusRow = row
+                statusLabel = lbl
+            }
+            statusLabel?.stringValue = text!
+            scrollToDate()
+        } else if statusRow != nil {
+            statusRow?.removeFromSuperview()
+            statusRow = nil
+            statusLabel = nil
+        }
+        updateSendButton()
+    }
+
+    func friendlyTool(_ name: String) -> String {
+        switch name {
+        case "terminal": return "a command"
+        case "execute_code": return "code"
+        case "web_search": return "a web search"
+        case "web_extract": return "a web page"
+        case "read_file": return "a file"
+        case "write_file": return "a file"
+        case "patch": return "an edit"
+        case "browser_exec": return "the browser"
+        case "delegate_task": return "a subagent"
+        case "vision_analyze": return "image analysis"
+        default: return name
+        }
+    }
+
+    // MARK: Send button appearance (arrow ↔ stop)
+
+    static func symbol(_ name: String) -> NSImage? {
+        let cfg = NSImage.SymbolConfiguration(pointSize: 15, weight: .bold)
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
+    }
+
+    func updateSendButton() {
+        guard let b = sendButton else { return }
+        if running {
+            if b.identifier?.rawValue != "stop" {
+                b.image = Self.symbol("stop.fill")
+                b.identifier = NSUserInterfaceItemIdentifier("stop")
+            }
+            b.isEnabled = true
+            b.layer?.backgroundColor = blue.cgColor
+        } else {
+            if b.identifier?.rawValue != "send" {
+                b.image = Self.symbol("arrow.up")
+                b.identifier = NSUserInterfaceItemIdentifier("send")
+            }
+            b.isEnabled = connected
+            b.layer?.backgroundColor = (connected ? blue : NSColor(srgbRed: 0.72, green: 0.75, blue: 0.80, alpha: 1)).cgColor
+        }
+    }
+
+    // MARK: Permission card
+
+    func removeApprovalCard() {
+        if let c = approvalCard {
+            stack.removeArrangedSubview(c)
+            c.removeFromSuperview()
+        }
+        approvalCard = nil
+    }
+
+    func showApprovalCard(_ p: [String: Any]) {
+        pendingApproval = p
+        removeApprovalCard()
+        clearPlaceholderIfPresent()
+
+        let card = NSView()
+        card.wantsLayer = true
+        card.translatesAutoresizingMaskIntoConstraints = false
+        let cl = card.layer!
+        cl.backgroundColor = NSColor.white.cgColor
+        cl.cornerRadius = 12
+        cl.cornerCurve = .continuous
+        cl.borderWidth = 1
+        cl.borderColor = NSColor(srgbRed: 0.85, green: 0.62, blue: 0.16, alpha: 1).cgColor
+
+        let title = NSTextField(labelWithString: "⚠️ Permission needed")
+        title.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        title.textColor = ink
+        title.translatesAutoresizingMaskIntoConstraints = false
+
+        var inner: [NSView] = [title]
+
+        if let cmd = p["command"] as? String, !cmd.isEmpty {
+            let cmdBox = NSView()
+            cmdBox.wantsLayer = true
+            cmdBox.translatesAutoresizingMaskIntoConstraints = false
+            cmdBox.layer!.backgroundColor = fieldBg.cgColor
+            cmdBox.layer!.cornerRadius = 8
+            cmdBox.layer!.cornerCurve = .continuous
+            let cmdLabel = NSTextField(wrappingLabelWithString: cmd)
+            cmdLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+            cmdLabel.textColor = ink
+            cmdLabel.translatesAutoresizingMaskIntoConstraints = false
+            cmdLabel.lineBreakMode = .byCharWrapping
+            cmdLabel.cell?.truncatesLastVisibleLine = false
+            cmdLabel.cell?.usesSingleLineMode = false
+            cmdLabel.drawsBackground = false
+            cmdLabel.isBordered = false
+            cmdLabel.isSelectable = true
+            cmdBox.addSubview(cmdLabel)
+            NSLayoutConstraint.activate([
+                cmdLabel.topAnchor.constraint(equalTo: cmdBox.topAnchor, constant: 6),
+                cmdLabel.leadingAnchor.constraint(equalTo: cmdBox.leadingAnchor, constant: 8),
+                cmdLabel.trailingAnchor.constraint(equalTo: cmdBox.trailingAnchor, constant: -8),
+                cmdLabel.bottomAnchor.constraint(equalTo: cmdBox.bottomAnchor, constant: -6),
+            ])
+            inner.append(cmdBox)
+        }
+        if let desc = p["description"] as? String, !desc.isEmpty {
+            let d = NSTextField(wrappingLabelWithString: desc)
+            d.font = NSFont.systemFont(ofSize: 11)
+            d.textColor = subText
+            d.translatesAutoresizingMaskIntoConstraints = false
+            inner.append(d)
+        }
+
+        // Buttons from the offered choices
+        let choices = (p["choices"] as? [String]) ?? ["once", "session", "always", "deny"]
+        let titles = ["once": "Allow", "session": "Allow this session", "always": "Always allow", "deny": "Deny"]
+        let btns: [NSButton] = ["once", "session", "always", "deny"].compactMap { (choice: String) -> NSButton? in
+            guard choices.contains(choice), let t = titles[choice] else { return nil }
+            let b = NSButton(title: t, target: self, action: #selector(approveClicked(_:)))
+            b.bezelStyle = choice == "deny" ? .rounded : .push
+            b.font = NSFont.systemFont(ofSize: 11, weight: choice == "deny" ? .regular : .medium)
+            b.identifier = NSUserInterfaceItemIdentifier(choice)
+            b.translatesAutoresizingMaskIntoConstraints = false
+            return b
+        }
+        if !btns.isEmpty {
+            let row = NSStackView(views: btns)
+            row.orientation = .horizontal
+            row.spacing = 8
+            row.translatesAutoresizingMaskIntoConstraints = false
+            inner.append(row)
+        }
+
+        let col = NSStackView(views: inner)
+        col.orientation = .vertical
+        col.spacing = 8
+        col.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(col)
+        NSLayoutConstraint.activate([
+            col.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+            col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+        ])
+
+        stack.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        approvalCard = card
+        scrollToDate()
+        debugLog("approval card shown: \(p["request_id"] ?? "?")")
+    }
+
+    @objc func approveClicked(_ sender: NSButton) {
+        guard let p = pendingApproval,
+              let rid = p["request_id"] as? String,
+              let choice = sender.identifier?.rawValue else { return }
+        let sid = runtimeSid ?? ""
+        debugLog("approval respond: \(choice) for \(rid)")
+        // disable further clicks on this card
+        if let card = approvalCard {
+            for v in card.subviews {
+                for sv in (v as? NSStackView)?.views ?? [] {
+                    (sv as? NSButton)?.isEnabled = false
+                }
+            }
+        }
+        gw.request("approval.respond", ["session_id": sid, "request_id": rid, "choice": choice]) { [weak self] _ in
+            guard let self else { return }
+            self.pendingApproval = nil
+            self.waitingForApproval = false
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self else { return }
+                self.removeApprovalCard()
+                self.updateStatusRow()
+                // if more approvals are queued, surface the next one
+                self.gw.request("approval.pending", ["session_id": self.runtimeSid ?? ""]) { [weak self] frame in
+                    guard let self else { return }
+                    if let res = frame?["result"] as? [String: Any],
+                       let list = res["approvals"] as? [[String: Any]],
+                       let next = list.first {
+                        self.waitingForApproval = true
+                        self.showApprovalCard(next)
+                        self.updateStatusRow()
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: Scrolling
 
     func scrollToDate() {
         DispatchQueue.main.async {
@@ -954,10 +1891,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func notchFrame() -> NSRect {
         guard let screen = NSScreen.main else { return .zero }
         let f = screen.frame
-        let visible = screen.visibleFrame   // top = bottom of menu bar / notch
+        let visible = screen.visibleFrame
         let panelW = panelSize.width, panelH = panelSize.height
         let x = visible.midX - panelW / 2
-        let y = visible.maxY - panelH       // panel top flush with notch bottom
+        let y = visible.maxY - panelH
         return NSRect(x: x, y: y, width: panelW, height: panelH)
     }
 
@@ -970,7 +1907,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let w = window else { return }
         isAnimating = true
         let final = notchFrame()
-        refreshSessions()
+        scheduleSessionsRefresh()
         // start just above the notch, invisible
         let start = NSRect(origin: NSPoint(x: final.origin.x, y: final.maxY), size: final.size)
         w.setFrame(start, display: false)
@@ -986,6 +1923,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.isAnimating = false
             self.panelVisible = true
             w.makeFirstResponder(self.inputText)
+            // make sure we're attached so the freshest transcript renders
+            if self.runtimeSid == nil && self.pickedStoredId != nil {
+                self.resumeStored(self.pickedStoredId!)
+            }
         })
     }
 
@@ -1020,59 +1961,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }, 1, &eventType, nil, nil)
     }
 
-    @objc func sendClicked() { send() }
+    // MARK: Input growth
 
     func growInput() {
         inputText.layoutManager?.ensureLayout(for: inputText.textContainer!)
         let nlines = max(1, Int(ceil(inputText.layoutManager!.usedRect(for: inputText.textContainer!).height / 16.5)))
-        let lines = max(2, min(6, nlines + (inputText.string.isEmpty ? 0 : 0)))
-        scrollInputHeight?.constant = CGFloat(21 * lines + 12)
-    }
-
-    func send() {
-        let raw = inputText.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty, !busy else { return }
-        // Split the message into prose and an attached image path (MEDIA:token or bare path).
-        // The image goes to the CLI via --image so the model actually SEES it;
-        // the user bubble keeps the raw text so addBubble renders the image inline.
-        let (q, imgPaths) = extractImagePaths(raw)
-        let image = imgPaths.first
-        let proseOnly = q.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !proseOnly.isEmpty || image != nil else { return }
-        clearPlaceholderIfPresent()
-        inputText.string = ""
-        placeholder.isHidden = !inputText.string.isEmpty
-        growInput()
-        addBubble(raw, role: "user")
-        busy = true
-        let spinner = NSTextField(labelWithString: "  thinking…")
-        spinner.font = NSFont.systemFont(ofSize: 11)
-        spinner.textColor = subText
-        stack.addArrangedSubview(spinner)
-        scrollToDate()
-        let session = currentSession
-        let model = selectedModel
-        DispatchQueue.global().async { [weak self] in
-            let (out, code) = runCLI(proseOnly.isEmpty ? "Describe the attached image."
-                                                       : proseOnly,
-                                     session: session, model: model, image: image)
-            DispatchQueue.main.async {
-                guard let self else { return }
-                self.busy = false
-                spinner.removeFromSuperview()
-                self.addBubble(out.isEmpty && code != 0 ? "CLI error (exit \(code))" : out, role: "assistant")
-                // If this was a fresh chat, adopt the newest session so subsequent
-                // sends continue the same conversation.
-                if self.currentSession == nil {
-                    self.currentSession = self.sessions.first?.id
-                }
-                self.refreshSessions()
-                // keep the adopted session accurate after refresh
-                if session == nil, let first = self.sessions.first {
-                    self.currentSession = first.id
-                }
-            }
-        }
+        let lines = min(8, nlines)
+        let H = max(44, 16.5 * CGFloat(lines) + 12)
+        scrollInputHeight?.constant = H
+        // keep the text vertically centered inside the field
+        inputText.textContainerInset = NSSize(width: 2, height: max(2, (H - 16.5 * CGFloat(lines)) / 2))
     }
 }
 
@@ -1120,15 +2018,7 @@ final class SessionRow: NSButton {
 
 extension AppDelegate: NSTextViewDelegate {
     func textDidChange(_ notification: Notification) {
-        placeholder.isHidden = !inputText.string.isEmpty
         growInput()
-    }
-    func textViewDidBeginEditing(_ notification: Notification) {
-        // clicked into / focused the input → hide the placeholder immediately
-        placeholder.isHidden = true
-    }
-    func textViewDidEndEditing(_ notification: Notification) {
-        placeholder.isHidden = !inputText.string.isEmpty
     }
     func textView(_ view: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if commandSelector == #selector(NSResponder.insertNewline(_:)) {

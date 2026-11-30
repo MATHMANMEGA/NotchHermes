@@ -449,6 +449,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var scrollSessions = NSScrollView()
     var modelPopup = NSPopUpButton()
     var sendButton: NSButton?
+    var scrollBottomButton: NSButton? = nil
     var currentSession: String? = nil
     var sessions: [SessionInfo] = []
     var sidebarView: NSView?
@@ -512,6 +513,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.gw.onConnected = { [weak self] in self?.handleGatewayConnected() }
             self.gw.onDisconnected = { [weak self] in self?.handleGatewayDisconnected() }
             self.gw.start()
+            self.startScrollObserving()
             self.pollTimer = Timer.scheduledTimer(withTimeInterval: 4, repeats: true) { [weak self] _ in
                 self?.pollActiveSessions()
             }
@@ -814,10 +816,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         w.initialFirstResponder = inputText
         window = w
+
+        // Floating "jump to bottom" pill, bottom-right of the chat area
+        let jump = NSButton(title: "↓", target: self, action: #selector(jumpToBottom))
+        jump.isBordered = false
+        jump.font = NSFont.systemFont(ofSize: 15, weight: .bold)
+        jump.contentTintColor = blue
+        jump.wantsLayer = true
+        jump.layer!.backgroundColor = NSColor.white.cgColor
+        jump.layer!.cornerRadius = 16
+        jump.layer!.cornerCurve = .continuous
+        jump.layer!.borderWidth = 1
+        jump.layer!.borderColor = hairline.cgColor
+        jump.layer!.shadowColor = NSColor.black.cgColor
+        jump.layer!.shadowOpacity = 0.15
+        jump.layer!.shadowRadius = 4
+        jump.layer!.shadowOffset = CGSize(width: 0, height: -1)
+        jump.translatesAutoresizingMaskIntoConstraints = false
+        jump.isHidden = true
+        clip.addSubview(jump)
+        NSLayoutConstraint.activate([
+            jump.widthAnchor.constraint(equalToConstant: 32),
+            jump.heightAnchor.constraint(equalToConstant: 32),
+            jump.trailingAnchor.constraint(equalTo: clip.trailingAnchor, constant: -24),
+            jump.bottomAnchor.constraint(equalTo: sep2.topAnchor, constant: -12),
+        ])
+        scrollBottomButton = jump
+        jump.toolTip = "Jump to latest messages"
+
         rebuildSidebar(sqliteSessions: loadSessions())
         showEmptyPlaceholder()
         buildNotchCatcher()
         updateSendButton()
+        updateScrollButton()
     }
 
     // MARK: Empty-state placeholder (logo + wordmark, centered)
@@ -1376,7 +1407,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         removeStreamingBubble()
         let stored = currentStoredId
         if let stored = stored, stored != "__new__" {
-            renderTranscript(loadMessages(sessionID: stored))
+            var msgs = loadMessages(sessionID: stored)
+            // While a turn is running, the just-sent user row may not be committed
+            // to the DB yet — keep showing it optimistically so it never vanishes.
+            if running, let last = lastSentOptimistic, !last.isEmpty,
+               !(msgs.last?.role == "user" && msgs.last?.text == last) {
+                // dedupe: drop an earlier duplicate of the same optimistic text
+                msgs.removeAll { $0.role == "user" && $0.text == last }
+                msgs.append((role: "user", text: last))
+            }
+            renderTranscript(msgs)
+            lastSentOptimistic = nil
         } else if newDraft {
             renderTranscript([])
         } else {
@@ -1875,13 +1916,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Scrolling
 
+    @objc func jumpToBottom() {
+        scrollToDate()
+    }
+
+    /// Show the floating ↓ pill when the transcript is scrolled up away from the bottom.
+    func updateScrollButton() {
+        guard let btn = scrollBottomButton else { return }
+        let contentH = scroll.contentView.frame.height
+        let cur = scroll.contentView.bounds.origin.y
+        let maxOff = max(0, stack.frame.height - contentH + 12)
+        let atBottom = maxOff - cur < 40
+        if atBottom != btn.isHidden { return }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.15
+            btn.animator().alphaValue = atBottom ? 0 : 1
+        }, completionHandler: {
+            btn.isHidden = atBottom
+        })
+    }
+
     func scrollToDate() {
         DispatchQueue.main.async {
             self.stack.layoutSubtreeIfNeeded()
             let contentH = self.scroll.contentView.frame.height
             self.scroll.contentView.scroll(to: NSPoint(x: 0, y: max(0, self.stack.frame.height - contentH + 12)))
             self.scroll.reflectScrolledClipView(self.scroll.contentView)
+            self.updateScrollButton()
         }
+    }
+
+    // Live scroll tracking: keep the ↓ pill in sync while the user scrolls manually
+    var scrollObserver: Any? = nil
+    func startScrollObserving() {
+        guard scrollObserver == nil else { return }
+        scrollObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification, object: scroll.contentView, queue: .main
+        ) { [weak self] _ in self?.updateScrollButton() }
+        scroll.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: .main
+        ) { [weak self] _ in self?.updateScrollButton() }
     }
 
     // MARK: Notch attach + animate

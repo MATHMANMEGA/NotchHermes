@@ -22,6 +22,12 @@ A native macOS Swift/AppKit menubar+notch app that gives access to the Hermes CL
 2. **Text box + bubbles unprofessional**: rounded corners clip text (bubbles use `wrappingLabelWithString` + masksToBounds + cornerRadius 12, no horizontal padding constraint inside the bubble → text touches/cuts at rounded edges). Fix: add padding constraints (e.g. tf width + height with insets, or put text in a container view with 10-12pt padding) and larger min bubble width.
 3. **App's 4 outer corners not transparent** — window bg is clear but `clip` view masks with cornerRadius 18 while the `root` layer draws shadow; the square corners visible are likely from the window contentView (`root`) still painting white beyond the clip, or shadowPath mismatch. Ensure `w.isOpaque = false`, root layer has no background color, and clip fully covers root.
 
+## Dec 1 2026 (later) — clipped bubble text (v2.3)
+- **Symptom**: user screenshot — last line of long messages cut off by the bubble edge.
+- **Root cause**: consequence of the v2.2 compression fix. With compression 250 the chat-area width WINS, so text views get assigned ~318pt, but `intrinsicContentSize` still measured the wrapped HEIGHT at `maxWrapWidth` (334) — fewer wrapped lines than reality → bubble too short → `masksToBounds` clips the last line.
+- **Fix** (SelectableTextView.swift): `intrinsicContentSize` measures height at `bounds.width` when already laid out (334-cap only as pre-layout fallback); `layout()` invalidates the intrinsic size whenever the assigned width changes (extra layout pass, converges). Plus a CLIP audit in `layout()` (debugLog when usedRect exceeds bounds — silent when healthy).
+- **Verification trap**: an external AX probe re-measuring strings at the AX width OVER-estimates needed height ~10% (markdown fonts differ, AX string loses newlines) — don't trust it as a clip oracle; the in-app usedRect-vs-bounds audit is authoritative.
+
 ## Dec 1 2026 — right-side flash on open (v2.2)
 - **Symptom**: opening the panel, the right side flashed/cut off then came back.
 - **Root cause**: SelectableTextView's intrinsic width (natural text capped at 334) was enforced at default REQUIRED compression resistance (1000) → every bubble demanded ≥360pt (334+2×13 padding) → via the `bubble ≤ 360` / `wrap == stack` / `stack == chatWidth−32` chain the chat area demanded more than 580 allowed → **AppKit grew the window to 596 the instant it became key**, and the old slide-down animation ended back at 580 → visible snap = the flash.

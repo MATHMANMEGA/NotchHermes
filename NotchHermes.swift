@@ -1888,7 +1888,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard let p = pendingApproval,
               let rid = p["request_id"] as? String,
               let choice = sender.identifier?.rawValue else { return }
-        let sid = runtimeSid ?? ""
         debugLog("approval respond: \(choice) for \(rid)")
         // disable further clicks on this card
         if let card = approvalCard {
@@ -1898,26 +1897,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         }
-        gw.request("approval.respond", ["session_id": sid, "request_id": rid, "choice": choice]) { [weak self] _ in
+        respondApproval(rid: rid, choice: choice, retriesLeft: 1)
+    }
+
+    /// Send approval.respond and verify the backend actually resolved it.
+    /// A nil frame (socket down) or an error frame (stale runtime sid — the backend
+    /// detaches sessions on every WS drop, and our socket drops every few minutes)
+    /// is NOT success: the agent thread is still blocked and the Hermes app still
+    /// shows the prompt. Re-attach to the stored session for a fresh runtime sid
+    /// and retry once before giving up — the backend can also resolve by request_id
+    /// across live sessions.
+    func respondApproval(rid: String, choice: String, retriesLeft: Int) {
+        let sid = runtimeSid ?? ""
+        debugLog("approval respond send: choice=\(choice) rid=\(rid) sid=\(sid) retriesLeft=\(retriesLeft)")
+        gw.request("approval.respond", ["session_id": sid, "request_id": rid, "choice": choice]) { [weak self] frame in
             guard let self else { return }
-            self.pendingApproval = nil
-            self.waitingForApproval = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self else { return }
-                self.removeApprovalCard()
-                self.updateStatusRow()
-                // if more approvals are queued, surface the next one
-                self.gw.request("approval.pending", ["session_id": self.runtimeSid ?? ""]) { [weak self] frame in
+            let resolved = (frame?["result"] as? [String: Any])?["resolved"] as? Int ?? 0
+            if resolved > 0 {
+                debugLog("approval respond OK: \(choice) for \(rid) (resolved \(resolved))")
+                self.pendingApproval = nil
+                self.waitingForApproval = false
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     guard let self else { return }
-                    if let res = frame?["result"] as? [String: Any],
-                       let list = res["approvals"] as? [[String: Any]],
-                       let next = list.first {
-                        self.waitingForApproval = true
-                        self.showApprovalCard(next)
-                        self.updateStatusRow()
+                    self.removeApprovalCard()
+                    self.updateStatusRow()
+                    // if more approvals are queued, surface the next one
+                    self.pollPendingApprovals()
+                }
+                return
+            }
+            let errDesc = frame.flatMap { ($0["error"] as? [String: Any]).map { String(describing: $0) } }
+                ?? "nil frame (socket down / timeout)"
+            debugLog("approval respond FAILED for \(rid): \(errDesc)")
+            if retriesLeft > 0, let stored = self.currentStoredId, stored != "__new__" {
+                // Stale sid: re-attach to the stored session, then retry once.
+                self.resumeStored(stored) { [weak self] in
+                    self?.respondApproval(rid: rid, choice: choice, retriesLeft: retriesLeft - 1)
+                }
+                return
+            }
+            // Honest failure: re-enable the buttons (the approval is still pending)
+            // and tell the user where it can actually be answered.
+            if let card = self.approvalCard {
+                for v in card.subviews {
+                    for sv in (v as? NSStackView)?.views ?? [] {
+                        (sv as? NSButton)?.isEnabled = true
                     }
                 }
             }
+            self.flashStatus("Couldn't reach Hermes — approve in the Hermes app")
+        }
+    }
+
+    /// Query the pending-approval queue and surface the next one (or clear the
+    /// waiting state when it drained — e.g. answered from the Hermes app).
+    func pollPendingApprovals() {
+        let sid = runtimeSid ?? ""
+        guard !sid.isEmpty else { return }
+        gw.request("approval.pending", ["session_id": sid]) { [weak self] frame in
+            guard let self else { return }
+            guard let res = frame?["result"] as? [String: Any],
+                  let list = res["approvals"] as? [[String: Any]] else { return }
+            if let next = list.first {
+                self.waitingForApproval = true
+                self.showApprovalCard(next)
+            } else {
+                self.waitingForApproval = false
+                self.removeApprovalCard()
+            }
+            self.updateStatusRow()
         }
     }
 

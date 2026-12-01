@@ -1917,6 +1917,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 debugLog("approval respond OK: \(choice) for \(rid) (resolved \(resolved))")
                 self.pendingApproval = nil
                 self.waitingForApproval = false
+                let msg: String
+                switch choice {
+                case "deny": msg = "✕ Denied — agent will not run it"
+                case "session": msg = "✓ Approved for this session — running"
+                case "always": msg = "✓ Always allowed — running"
+                default: msg = "✓ Allowed — running"
+                }
+                self.flashStatus(msg)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
                     guard let self else { return }
                     self.removeApprovalCard()

@@ -111,6 +111,33 @@ final class SelectableTextView: NSTextView, NSTextViewDelegate {
 
     // stay read-only
     override var isEditable: Bool { get { false } set {} }
+
+    // NSTextView's default acceptsFirstResponder is tied to editability; with our
+    // isEditable=false override AppKit would never make this view first responder
+    // on click — selection still works (internal tracking), but menu actions like
+    // copy: are delivered to the FIRST RESPONDER ONLY, so ⌘C went to the input
+    // field (empty selection → no-op → clipboard never changes → Edit menu never
+    // flashes). Accepting first-responder status fixes the routing.
+    override var acceptsFirstResponder: Bool { true }
+
+    // NOTE: there is deliberately NO performKeyEquivalent override here. One that
+    // handled Cmd-C "for" the view swallowed the event for the FIRST bubble in
+    // the chain (which has no selection) before the bubble holding the user's
+    // selection — or the Edit menu — ever saw it. Key equivalents must stay with
+    // the menu system, which routes copy:/selectAll: to the first responder.
+
+    override func copy(_ sender: Any?) {
+        // Menu-routed copy: write plain + RTF for the current selection.
+        let r = selectedRange()
+        guard r.length > 0, let ts = textStorage else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(ts.attributedSubstring(from: r).string, forType: .string)
+        if let rtf = ts.rtf(from: r) {
+            pb.setData(rtf, forType: .rtf)
+        }
+    }
+
     override func changeAttributes(_ sender: Any?) {}
     override func changeColor(_ sender: Any?) {}
     override func changeFont(_ sender: Any?) {}

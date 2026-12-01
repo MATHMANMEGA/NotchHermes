@@ -50,62 +50,36 @@ final class NotchStackView: NSStackView {
     override var isFlipped: Bool { true }
 }
 
-// MARK: - Manual resize handles (borderless window can't use .resizable without square-corner artifacts)
+// MARK: - Manual move handles (drag the window by its border strips)
 
-final class ResizeHandle: NSView {
-    enum Edge { case left, right, bottom, bottomLeft, bottomRight }
-    let edge: Edge
-    init(edge: Edge) { self.edge = edge; super.init(frame: .zero) }
-    required init?(coder: NSCoder) { fatalError() }
+final class MoveHandle: NSView {
     override func mouseDown(with event: NSEvent) {
-        (window as? KeyableWindow)?.beginResize(edge, startMouse: NSEvent.mouseLocation)
-    }
-    override func resetCursorRects() {
-        switch edge {
-        case .left, .right: addCursorRect(bounds, cursor: .resizeLeftRight)
-        case .bottom: addCursorRect(bounds, cursor: .resizeUpDown)
-        case .bottomLeft, .bottomRight: addCursorRect(bounds, cursor: .resizeLeftRight)
-        }
+        (window as? KeyableWindow)?.beginMove(startMouse: NSEvent.mouseLocation)
     }
 }
 
 extension KeyableWindow {
-    func beginResize(_ edge: ResizeHandle.Edge, startMouse: NSPoint) {
+    // Replaces the old edge-resize loop: same tracking pattern, but only translates
+    // the frame (sides/corners MOVE the window; resizing is gone by design).
+    // NOTE: pump the app event queue with nextEvent(matching:) — NSApp.currentEvent
+    // inside this handler is the mouseDown itself, so the old guard-style loop broke
+    // immediately and never moved anything.
+    func beginMove(startMouse: NSPoint) {
         let startFrame = frame
-        var last = startFrame
-        var tracking = true
-        while tracking {
-            guard let e = NSApp.currentEvent, e.type == .leftMouseDragged || e.type == .leftMouseUp else { break }
-            if e.type == .leftMouseUp { tracking = false }
+        let mask: NSEvent.EventTypeMask = [.leftMouseDragged, .leftMouseUp]
+        while true {
+            guard let e = NSApp.nextEvent(matching: mask, until: Date.distantFuture,
+                                          inMode: .eventTracking, dequeue: true) else { break }
+            if e.type == .leftMouseUp {
+                NSApp.postEvent(e, atStart: false)   // let AppKit see the release
+                break
+            }
             let now = NSEvent.mouseLocation
-            var f = startFrame
-            let minW: CGFloat = 460, minH: CGFloat = 500
-            let dx = now.x - startMouse.x
-            let dy = startMouse.y - now.y
-            switch edge {
-            case .right:
-                f.size.width = max(minW, startFrame.width + dx)
-            case .left:
-                f.size.width = max(minW, startFrame.width - dx)
-                f.origin.x = startFrame.maxX - f.width
-            case .bottom:
-                f.size.height = max(minH, startFrame.height + dy)
-                f.origin.y = startFrame.maxY - f.height
-            case .bottomLeft:
-                f.size.width = max(minW, startFrame.width - dx)
-                f.origin.x = startFrame.maxX - f.width
-                f.size.height = max(minH, startFrame.height + dy)
-                f.origin.y = startFrame.maxY - f.height
-            case .bottomRight:
-                f.size.width = max(minW, startFrame.width + dx)
-                f.size.height = max(minH, startFrame.height + dy)
-                f.origin.y = startFrame.maxY - f.height
-            }
-            if f != last { setFrame(f, display: true); last = f }
-            if !tracking {
-                DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.persistSize() }
-            }
-            if tracking { usleep(8000) }
+            let f = NSRect(x: startFrame.origin.x + now.x - startMouse.x,
+                            y: startFrame.origin.y + now.y - startMouse.y,
+                            width: startFrame.width,
+                            height: startFrame.height)
+            if f.origin != frame.origin { setFrame(f, display: true) }
         }
     }
 }
@@ -499,7 +473,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var deltaCount = 0
     var refreshingTranscript = false
     var streamingWrap: NSView? = nil
-    var streamingField: NSTextField? = nil
+    var streamingField: SelectableTextView? = nil
     var statusRow: NSView? = nil
     var statusLabel: NSTextField? = nil
     var approvalCard: NSView? = nil
@@ -545,7 +519,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.isReleasedWhenClosed = false
         w.level = .floating
         w.backgroundColor = .clear
-        w.isMovableByWindowBackground = true
+        // Moving: only via the border strips below — the background itself must
+        // NOT drag, or text selection clicks anywhere in the panel would move it.
         w.hasShadow = true   // native macOS soft shadow around the rounded card
         w.appearance = NSAppearance(named: .aqua)
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -584,22 +559,62 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             clip.trailingAnchor.constraint(equalTo: root.trailingAnchor),
         ])
 
-        // Invisible resize handles along the edges
-        for (edge, w, h, x, y) in [
-            (ResizeHandle.Edge.left, 6.0, 9999.0, 0.0, 0.0),
-            (ResizeHandle.Edge.right, 6.0, 9999.0, -6.0, 0.0),
-            (ResizeHandle.Edge.bottom, 9999.0, 6.0, 0.0, 0.0),
-            (ResizeHandle.Edge.bottomLeft, 22.0, 22.0, 0.0, 0.0),
-            (ResizeHandle.Edge.bottomRight, 22.0, 22.0, -22.0, 0.0),
-        ] as [(ResizeHandle.Edge, CGFloat, CGFloat, CGFloat, CGFloat)] {
-            let handle = ResizeHandle(edge: edge)
+        // Invisible move strips: drag any side of the window to move it.
+        // (Replaces the old resize handles — resizing is removed by design;
+        //  size still persists via panelSize2 and is restored on relaunch.)
+        // Strips are above the content, so keep them thin; the header controls
+        // start 12pt below the top edge, so a 10pt top strip clears them.
+        // Geometry is bottom-left origin: \"top strip\" pins its BOTTOM to
+        // root.bottom + strip (i.e. 10pt above the root's bottom edge = the TOP),
+        // \"bottom strip\" pins to root.bottom exactly.
+        let strip: CGFloat = 10
+        // Left strip: x 0..strip
+        do {
+            let handle = MoveHandle()
             handle.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(handle)
             NSLayoutConstraint.activate([
-                handle.widthAnchor.constraint(equalToConstant: w),
-                handle.heightAnchor.constraint(equalToConstant: h),
-                handle.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: x),
-                handle.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: y),
+                handle.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                handle.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+                handle.widthAnchor.constraint(equalToConstant: strip),
+                handle.heightAnchor.constraint(equalTo: root.heightAnchor),
+            ])
+        }
+        // Right strip: x W-strip..W
+        do {
+            let handle = MoveHandle()
+            handle.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(handle)
+            NSLayoutConstraint.activate([
+                handle.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+                handle.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+                handle.widthAnchor.constraint(equalToConstant: strip),
+                handle.heightAnchor.constraint(equalTo: root.heightAnchor),
+            ])
+        }
+        // Top strip: pin TOP to root's top (bottomAnchor+strip would land 10pt
+        // above the BOTTOM edge in bottom-left-origin window coords)
+        do {
+            let handle = MoveHandle()
+            handle.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(handle)
+            NSLayoutConstraint.activate([
+                handle.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                handle.topAnchor.constraint(equalTo: root.topAnchor),
+                handle.widthAnchor.constraint(equalTo: root.widthAnchor),
+                handle.heightAnchor.constraint(equalToConstant: strip),
+            ])
+        }
+        // Bottom strip: y 0..strip
+        do {
+            let handle = MoveHandle()
+            handle.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(handle)
+            NSLayoutConstraint.activate([
+                handle.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                handle.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+                handle.widthAnchor.constraint(equalTo: root.widthAnchor),
+                handle.heightAnchor.constraint(equalToConstant: strip),
             ])
         }
 
@@ -1548,20 +1563,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             l.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
         }
 
-        var tf: NSTextField?
+        var tf: NSView?
         if hasText {
-            let t = NSTextField(wrappingLabelWithString: "")
-            t.attributedStringValue = renderMessage(displayText, font: baseFont, color: textColor)
-            t.font = baseFont
-            t.textColor = textColor
+            let t: NSView
+            t = SelectableTextView(attributed: renderMessage(displayText, font: baseFont, color: textColor))
             t.translatesAutoresizingMaskIntoConstraints = false
-            t.isEditable = false
-            t.isSelectable = false
-            t.lineBreakMode = .byWordWrapping
-            t.cell?.truncatesLastVisibleLine = false
-            t.cell?.usesSingleLineMode = false
-            t.drawsBackground = false
-            t.isBordered = false
             bubble.addSubview(t)
             NSLayoutConstraint.activate([
                 t.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 9),
@@ -1648,17 +1654,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             l.backgroundColor = bubbleGray.cgColor
             l.borderWidth = 1
             l.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
-            let t = NSTextField(wrappingLabelWithString: "")
-            t.font = baseFont
-            t.textColor = ink
+            let t = SelectableTextView(attributed: renderMessage("", font: baseFont, color: ink))
             t.translatesAutoresizingMaskIntoConstraints = false
-            t.isEditable = false
-            t.isSelectable = false
-            t.lineBreakMode = .byWordWrapping
-            t.cell?.truncatesLastVisibleLine = false
-            t.cell?.usesSingleLineMode = false
-            t.drawsBackground = false
-            t.isBordered = false
             bubble.addSubview(t)
             NSLayoutConstraint.activate([
                 t.topAnchor.constraint(equalTo: bubble.topAnchor, constant: 9),
@@ -1681,7 +1678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let heavy = inflightText.count > 2000 && (deltaCount % 8) != 0
         if !heavy {
             let txt = inflightText.isEmpty ? "…" : inflightText
-            streamingField?.attributedStringValue = renderMessage(txt, font: NSFont.systemFont(ofSize: 12.5), color: ink)
+            streamingField?.updateText(renderMessage(txt, font: NSFont.systemFont(ofSize: 12.5), color: ink))
             scrollToDate()
         }
     }
@@ -2023,16 +2020,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isAnimating = true
         let final = notchFrame()
         scheduleSessionsRefresh()
-        // start just above the notch, invisible
-        let start = NSRect(origin: NSPoint(x: final.origin.x, y: final.maxY), size: final.size)
-        w.setFrame(start, display: false)
+        // Pure fade-in (no frame animation): animating the frame of a clear,
+        // shadowed, borderless window makes the shadow path recomputation lag
+        // the frame mid-flight, which showed up as a right-edge flash/clipping
+        // artifact. Placing the window at its final rect and fading alpha only
+        // removes that entire class of artifact.
+        w.setFrame(final, display: false)
         w.alphaValue = 0
         w.makeKeyAndOrderFront(nil)
+        // If AppKit expanded the window (autolayout overflow at key time), snap back.
+        if w.frame.size != final.size {
+            debugLog("openPanel: size drifted \(w.frame.size), resetting to \(final.size)")
+            w.setFrame(final, display: true)
+        }
         NSApp.activate(ignoringOtherApps: true)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.28
+            ctx.duration = 0.22
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            w.animator().setFrame(final, display: true)
             w.animator().alphaValue = 1
         }, completionHandler: {
             self.isAnimating = false
@@ -2048,17 +2052,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func closePanel() {
         guard let w = window else { return }
         isAnimating = true
-        let final = notchFrame()
-        let up = NSRect(origin: NSPoint(x: final.origin.x, y: final.maxY), size: final.size)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
+            ctx.duration = 0.18
             ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            w.animator().setFrame(up, display: true)
             w.animator().alphaValue = 0
         }, completionHandler: {
             w.orderOut(nil)
-            w.setFrame(final, display: false)
-            w.alphaValue = 0
+            w.alphaValue = 1
             self.isAnimating = false
             self.panelVisible = false
         })
@@ -2150,9 +2150,5 @@ extension NSEvent {
 }
 
 // MARK: - Bootstrap
-
-let app = NSApplication.shared
-let delegate = AppDelegate()
-app.delegate = delegate
-app.setActivationPolicy(.accessory)
-app.run()
+// (moved to main.swift — top-level expressions are only allowed in main.swift
+//  once the build has more than one source file)

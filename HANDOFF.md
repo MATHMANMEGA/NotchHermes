@@ -17,6 +17,13 @@ A native macOS Swift/AppKit menubar+notch app that gives access to the Hermes CL
 - Session list: parses `hermes sessions list` table (split on 2+ spaces, columns Title/Preview/LastActive/ID).
 - Old chats: sqlite3 direct read of `~/.hermes/state.db` (`SELECT role, content FROM messages WHERE session_id=?`), clicking a sidebar row loads full history.
 
+## Dec 1 2026 — approval card fake-dismiss (v2.4)
+- **Symptom**: clicking Allow/Deny in the notch dismissed the card, but the Hermes app's approval prompt stayed up — the approval was never actually resolved; the agent thread stayed blocked.
+- **Root cause (two bugs)**: (1) `approveClicked` ignored the `approval.respond` response frame (`{ [weak self] _ in }`) — a backend error or a nil frame (socket down) dismissed the card anyway. (2) The backend **detaches the session on every WS disconnect**; the notch client's socket drops every ~3-4 min (code 1006, seen in gui.log), so the runtime sid the card was minted with is often dead by click time — `approval.respond`/`approval.pending` then 4001 ("session not found"). 1,378 such rejections logged. The backend's own hint: "client should resume the stored session" — NotchHermes never did.
+- **Fix** (`respondApproval(rid:choice:retriesLeft:)`): send respond → check `result.resolved > 0`; on failure re-attach via `session.resume(stored)` for a fresh runtime sid and retry once; on final failure re-enable buttons + `flashStatus("Couldn't reach Hermes — approve in the Hermes app")`. Added `pollPendingApprovals()` (shared by post-respond drain + the 4-min safety poll) that also dismisses the card when the queue drained (answered elsewhere).
+- **Why 4001 is recoverable**: backend `approval.respond` resolves by `request_id` across ALL live sessions, then by stored id (`_approval_respond_session_fallback`) — so a retry after re-attach lands.
+- **Not yet E2E-tested with a live prompt**: test commands passed the auto-allow rules without gating. Next time an approval card appears (both surfaces), click Allow in the notch — expect `approval respond OK` in /tmp/notchhermes/debug.txt and the Hermes app's prompt to clear.
+
 ## Known remaining issues (user's last feedback, unfixed)
 1. **Previous sessions sometimes invisible in sidebar** — root cause was GUI PATH breaking `env hermes`; fixed by absolute path but user says still can't see them (verify).
 2. **Text box + bubbles unprofessional**: rounded corners clip text (bubbles use `wrappingLabelWithString` + masksToBounds + cornerRadius 12, no horizontal padding constraint inside the bubble → text touches/cuts at rounded edges). Fix: add padding constraints (e.g. tf width + height with insets, or put text in a container view with 10-12pt padding) and larger min bubble width.

@@ -74,8 +74,13 @@ final class SelectableTextView: NSTextView, NSTextViewDelegate {
         c.size = NSSize(width: Self.unwrapWidth, height: CGFloat.greatestFiniteMagnitude)
         lm.ensureLayout(for: c)
         let natural = ceil(lm.usedRect(for: c).width)
-        // 2) wrap at min(natural, maxWrapWidth) and take the height
-        let w = min(Self.maxWrapWidth, natural)
+        // 2) measure the HEIGHT at the width we actually have. Falling back to
+        //    maxWrapWidth over-measures the width and UNDER-measures the height
+        //    (fewer wrapped lines); the assigned width is narrower (chat width
+        //    wins, compression 250) -> real text is taller -> last line clipped
+        //    by the bubble's masksToBounds.
+        let avail = bounds.width > 0 ? bounds.width : min(Self.maxWrapWidth, natural)
+        let w = min(avail, natural)
         c.size = NSSize(width: w, height: CGFloat.greatestFiniteMagnitude)
         lm.ensureLayout(for: c)
         let h = ceil(lm.usedRect(for: c).height)
@@ -85,12 +90,22 @@ final class SelectableTextView: NSTextView, NSTextViewDelegate {
 
     override func layout() {
         super.layout()
-        // keep the container in sync with the autolayout-assigned frame so
-        // on-screen wrapping matches the measured size
+        // Keep the container in sync with the autolayout-assigned width, and
+        // when the assigned width CHANGES, invalidate our intrinsic size so the
+        // height is re-measured at the new width (fixes bottom-line clipping).
         if let c = textContainer, bounds.width > 0, c.widthTracksTextView == false,
-           c.size.width != bounds.width {
+           abs(c.size.width - bounds.width) > 0.5 {
             c.size = NSSize(width: bounds.width, height: CGFloat.greatestFiniteMagnitude)
             layoutManager?.ensureLayout(for: c)
+            invalidateIntrinsicContentSize()
+        }
+        // CLIP AUDIT: does the laid-out text exceed the view bounds?
+        if let c = textContainer, let lm = layoutManager, bounds.width > 0 {
+            lm.ensureLayout(for: c)
+            let used = lm.usedRect(for: c)
+            if used.height > bounds.height + 0.5 || used.width > bounds.width + 0.5 {
+                debugLog("CLIP: text \(Int(used.width))x\(Int(used.height)) > view \(Int(bounds.width))x\(Int(bounds.height)) '\(String(string.prefix(40)))'")
+            }
         }
     }
 

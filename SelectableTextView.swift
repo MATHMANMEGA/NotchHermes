@@ -74,14 +74,19 @@ final class SelectableTextView: NSTextView, NSTextViewDelegate {
         c.size = NSSize(width: Self.unwrapWidth, height: CGFloat.greatestFiniteMagnitude)
         lm.ensureLayout(for: c)
         let natural = ceil(lm.usedRect(for: c).width)
-        // 2) measure the HEIGHT at the width we actually have. Falling back to
-        //    maxWrapWidth over-measures the width and UNDER-measures the height
-        //    (fewer wrapped lines); the assigned width is narrower (chat width
-        //    wins, compression 250) -> real text is taller -> last line clipped
-        //    by the bubble's masksToBounds.
-        let avail = bounds.width > 0 ? bounds.width : min(Self.maxWrapWidth, natural)
-        let w = min(avail, natural)
-        c.size = NSSize(width: w, height: CGFloat.greatestFiniteMagnitude)
+        // 2) intrinsic WIDTH: natural capped at maxWrapWidth — NEVER the stale
+        //    bounds.width. A streaming view grows delta-by-delta and bounds.width
+        //    is the PREVIOUS delta's width; using it froze the bubble at the first
+        //    fragment's width (tall thin column, ~one word per line). v2.6.
+        let w = min(natural, Self.maxWrapWidth)
+        // 3) HEIGHT: measure at the ASSIGNED width once laid out (v2.3 clip fix —
+        //    the chat area may compress us below maxWrapWidth, and measuring too
+        //    wide under-counts wrapped lines -> last line clipped). A stale or
+        //    narrower width only OVER-measures height (extra space, no clip);
+        //    layout() re-invalidates on width change and converges.
+        let avail = bounds.width > 0 ? bounds.width : w
+        let measureW = min(avail, natural)
+        c.size = NSSize(width: measureW, height: CGFloat.greatestFiniteMagnitude)
         lm.ensureLayout(for: c)
         let h = ceil(lm.usedRect(for: c).height)
         c.size = saved
@@ -119,6 +124,39 @@ final class SelectableTextView: NSTextView, NSTextViewDelegate {
     // field (empty selection → no-op → clipboard never changes → Edit menu never
     // flashes). Accepting first-responder status fixes the routing.
     override var acceptsFirstResponder: Bool { true }
+
+    // A read-only bubble can BE first responder (needed for ⌘C routing); when it
+    // is, a nil-target ⌘V would land here and die as a read-only no-op. Forward
+    // it to the composer input so image/text paste works from anywhere. v2.6.2.
+    override func paste(_ sender: Any?) {
+        if let input = (NSApp.delegate as? AppDelegate)?.inputText {
+            input.paste(sender)
+        }
+    }
+
+    // v2.13: the app never activates now, so the Edit menu can no longer
+    // backstop key equivalents — the key window's performKeyEquivalent chain
+    // is the only path that owns ⌘C. GUARDED: only the bubble that actually
+    // HOLDS the selection may consume it; an unconditional handler would let
+    // the first bubble in the chain swallow ⌘C for every other bubble (the
+    // v2.6.2 lesson). ⌘A too, only when THIS bubble is first responder.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown,
+           event.modifierFlags.contains(.command),
+           !event.modifierFlags.contains(.shift),
+           !event.modifierFlags.contains(.option) {
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if key == "c", selectedRange().length > 0 {
+                copy(nil)
+                return true
+            }
+            if key == "a", (NSApp.keyWindow?.firstResponder as? SelectableTextView) === self {
+                selectAll(nil)
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 
     // NOTE: there is deliberately NO performKeyEquivalent override here. One that
     // handled Cmd-C "for" the view swallowed the event for the FIRST bubble in

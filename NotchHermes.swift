@@ -20,6 +20,118 @@ final class InputTextView: NSTextView {
         super.mouseDown(with: event)
         onMouseDown?()   // fired the instant the field is clicked, before typing
     }
+    // v2.13: non-activating panel may not be key yet when clicked (e.g. after
+    // the user clicked away); accept the first click so it both re-keys and
+    // places the caret in one click (same reasoning as CatcherView).
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    // Event-level ⌘V catch (v2.12): AppKit's menu key-equivalent matching proved
+    // unreliable in this borderless/accessory-panel setup — with the panel open,
+    // the app frontmost and a Paste menu item present, ⌘V still never reached
+    // paste:. performKeyEquivalent is called on every view in the key window's
+    // hierarchy regardless of menu state or first responder, so this catches
+    // the keystroke directly. Returning true stops further processing.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown,
+           event.modifierFlags.contains(.command),
+           !event.modifierFlags.contains(.shift),
+           !event.modifierFlags.contains(.option) {
+            let key = event.charactersIgnoringModifiers?.lowercased()
+            if key == "v" {
+                paste(nil)
+                return true
+            }
+            // v2.13: the app never activates, so no Edit menu can backstop key
+            // equivalents — the input owns ⌘C/⌘A itself. GUARDED: an input with
+            // no selection must not steal ⌘C from a bubble that holds one, and
+            // ⌘A only applies when the input itself is first responder.
+            if key == "c", selectedRange().length > 0 {
+                copy(nil)
+                return true
+            }
+            if key == "a", NSApp.keyWindow?.firstResponder === self {
+                selectAll(nil)
+                return true
+            }
+        }
+        return super.performKeyEquivalent(with: event)
+    }
+    // ⌘V with image data on the clipboard (screenshots, copied images) →
+    // attach as a temp-file MEDIA: token instead of pasting nothing. Text
+    // pastes fall through to the default behavior. v2.6.
+    override func paste(_ sender: Any?) {
+        let pb = NSPasteboard.general
+        debugLog("paste: types=\(pb.types?.map { $0.rawValue } ?? [])")
+        if let path = InputTextView.imagePathFromPasteboard(pb) {
+            debugLog("paste: image attached → \(path)")
+            onImageDrop?(path)
+            return
+        }
+        // Fallback: let the system synthesize an NSImage from ANY image-bearing
+        // flavor (covers private/exotic UTIs like Shottr's). No image → nil list.
+        if let imgs = pb.readObjects(forClasses: [NSImage.self], options: nil) as? [NSImage],
+           let img = imgs.first, let path = InputTextView.writePastePNG(img) {
+            debugLog("paste: image via NSImage synthesis → \(path)")
+            onImageDrop?(path)
+            return
+        }
+        // The clipboard held text: log WHAT text so paste mysteries are diagnosable.
+        if let t = pb.string(forType: .string) {
+            let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+            debugLog("paste: text '\(trimmed.prefix(80))'")
+            // Pasted a path to an existing image file? Stage it as an attachment.
+            if trimmed.hasPrefix("/"), FileManager.default.fileExists(atPath: trimmed) {
+                let ext = (trimmed as NSString).pathExtension.lowercased()
+                if ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"].contains(ext) {
+                    debugLog("paste: text is an image file path → \(trimmed)")
+                    onImageDrop?(trimmed)
+                    return
+                }
+            }
+        }
+        debugLog("paste: no image on pasteboard; default text paste")
+        super.paste(sender)
+    }
+    /// Image on the pasteboard → temp-file path (nil if the pasteboard has no image).
+    static func imagePathFromPasteboard(_ pb: NSPasteboard) -> String? {
+        let rawTypes = Set((pb.types ?? []).map { $0.rawValue })
+        let imageTypes: [String] = [
+            "public.tiff", "public.png", "public.jpeg", "public.jpg",
+            NSPasteboard.PasteboardType.fileURL.rawValue,
+        ]
+        guard !rawTypes.isDisjoint(with: imageTypes) else { return nil }
+        // Raw image data flavors (TIFF/PNG/JPEG) — decode first-match wins.
+        for flavor in ["public.tiff", "public.png", "public.jpeg", "public.jpg"] {
+            guard let data = pb.data(forType: NSPasteboard.PasteboardType(rawValue: flavor)) else { continue }
+            debugLog("paste: decoding \(flavor), \(data.count) bytes")
+            guard let img = NSImage(data: data), let path = writePastePNG(img) else { continue }
+            return path
+        }
+        // Image FILE URL on the pasteboard (Finder/Preview copy): attach in place.
+        if let urls = pb.readObjects(forClasses: [NSURL.self],
+                                      options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            debugLog("paste: file URLs = \(urls.map { $0.path })")
+            for u in urls {
+                let ext = u.pathExtension.lowercased()
+                if ["png", "jpg", "jpeg", "gif", "webp", "heic", "tiff", "bmp"].contains(ext) {
+                    return u.path
+                }
+            }
+        }
+        return nil
+    }
+    /// Encode clipboard image data as PNG under /tmp (the MEDIA: extractor only
+    /// recognizes /Users, /private and /tmp roots; NSTemporaryDirectory() is a
+    /// /var/folders path that would NOT match and silently drop the image).
+    static func writePastePNG(_ img: NSImage) -> String? {
+        guard let tiff = img.tiffRepresentation,
+              let rep = NSBitmapImageRep(data: tiff),
+              let png = rep.representation(using: .png, properties: [:]) else { return nil }
+        let dir = "/tmp/notchhermes-paste"
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let path = dir + "/paste-" + UUID().uuidString + ".png"
+        do { try png.write(to: URL(fileURLWithPath: path)); return path }
+        catch { return nil }
+    }
     // Drag-and-drop of image files: insert a MEDIA: token instead of the default behavior
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let board = sender.draggingPasteboard
@@ -36,9 +148,125 @@ final class InputTextView: NSTextView {
     }
 }
 
-final class KeyableWindow: NSWindow {
+final class KeyablePanel: NSPanel {
+    // Spotlight-pattern window: a NON-ACTIVATING key panel. It becomes the KEY
+    // window (typing, caret, ⌘V, Esc, responder chain) while the app stays
+    // .accessory and never becomes active — so the previously-used app keeps
+    // its menu bar, Dock icon and frontmost status. Requires .nonactivatingPanel
+    // in the styleMask at creation time (set in buildWindow); without it,
+    // makeKeyAndOrderFront would activate the app.
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+// MARK: - WhatsApp-style typing dots (three pulsing circles)
+
+final class TypingDotsView: NSView {
+    private var dots: [CALayer] = []
+    var animating = false { didSet { syncAnimation() } }
+    var dotColor: NSColor = NSColor(srgbRed: 0.42, green: 0.45, blue: 0.50, alpha: 1) {
+        didSet { for d in dots { d.backgroundColor = dotColor.cgColor } }
+    }
+
+    override init(frame: NSRect) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 34, height: 14))
+        wantsLayer = true
+        for _ in 0..<3 {
+            let d = CALayer()
+            d.cornerRadius = 4
+            d.backgroundColor = dotColor.cgColor
+            layer?.addSublayer(d)
+            dots.append(d)
+        }
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Without this, Auto Layout (stack views) collapses the view to a garbage
+    /// size — the dots rendered squashed/overlapping in the status pill. v2.9.
+    override var intrinsicContentSize: NSSize { NSSize(width: 34, height: 14) }
+
+    override func layout() {
+        super.layout()
+        let r: CGFloat = 4, gap: CGFloat = 5
+        for (i, d) in dots.enumerated() {
+            let x = CGFloat(i) * (r * 2 + gap)
+            d.frame = NSRect(x: x, y: (bounds.height - r * 2) / 2, width: r * 2, height: r * 2)
+        }
+    }
+
+    private func syncAnimation() {
+        // WhatsApp-faithful cadence (v2.13): each dot follows a half-rectified
+        // sine — rises smoothly, settles, RESTS at the baseline until the next
+        // wave. Dots are phase-shifted so a wave sweeps left→right. Sampled at
+        // 24 frames/keyframes so motion is buttery, not the stiff 2-keyframe hop.
+        let period = 1.35
+        let stagger = 0.15   // fraction of period between dots
+        let amp: CGFloat = 4.2
+        let samples = 24
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (i, d) in dots.enumerated() {
+            d.removeAnimation(forKey: "pulse")
+            d.removeAnimation(forKey: "lift")
+            guard animating else {
+                d.opacity = 0.35
+                d.transform = CATransform3DIdentity
+                continue
+            }
+            d.opacity = 1
+            var yVals: [Any] = []
+            var oVals: [Any] = []
+            var times: [NSNumber] = []
+            for s in 0...samples {
+                let t = Double(s) / Double(samples)
+                let phase = t - Double(i) * stagger
+                let wave = max(0, sin(2 * Double.pi * phase))
+                yVals.append(-amp * CGFloat(wave))
+                oVals.append(0.35 + 0.65 * CGFloat(wave))
+                times.append(NSNumber(value: t))
+            }
+            let rise = CAKeyframeAnimation(keyPath: "transform.translation.y")
+            rise.values = yVals
+            rise.keyTimes = times
+            rise.duration = period
+            rise.repeatCount = Float.greatestFiniteMagnitude
+            d.add(rise, forKey: "lift")
+            let dim = CAKeyframeAnimation(keyPath: "opacity")
+            dim.values = oVals
+            dim.keyTimes = times
+            dim.duration = period
+            dim.repeatCount = Float.greatestFiniteMagnitude
+            d.add(dim, forKey: "pulse")
+        }
+        CATransaction.commit()
+    }
+}
+
+/// Minimal app menu: without an Edit menu, ⌘V is never dispatched in an
+/// accessory (menu-bar-less) app — the key-equivalent has no menu item to
+/// match, so paste: never reaches the text view. This restores standard
+/// Cut/Copy/Paste/Select All key handling.
+func buildAppMenu() -> NSMenu {
+    let main = NSMenu()
+    func item(_ title: String, _ sel: Selector, _ key: String, _ menu: NSMenu, mods: NSEvent.ModifierFlags = [.command]) {
+        let mi = NSMenuItem(title: title, action: sel, keyEquivalent: key)
+        mi.keyEquivalentModifierMask = mods
+        menu.addItem(mi)
+    }
+    let app = NSMenu(title: "NotchHermes")
+    app.addItem(NSMenuItem(title: "Quit NotchHermes", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
+    let appItem = NSMenuItem(); appItem.submenu = app; main.addItem(appItem)
+    let edit = NSMenu(title: "Edit"); let editItem = NSMenuItem(); editItem.submenu = edit; main.addItem(editItem)
+    item("Undo", Selector(("undo:")), "z", edit)
+    item("Redo", Selector(("redo:")), "Z", edit)
+    edit.addItem(.separator())
+    item("Cut", #selector(NSText.cut(_:)), "x", edit)
+    item("Copy", #selector(NSText.copy(_:)), "c", edit)
+    item("Paste", #selector(NSText.paste(_:)), "v", edit)
+    item("Select All", #selector(NSText.selectAll(_:)), "a", edit)
+    let win = NSMenu(title: "Window"); let winItem = NSMenuItem(); winItem.submenu = win; main.addItem(winItem)
+    item("Close Panel", #selector(AppDelegate.toggle), "w", win)
+    return main
 }
 
 /// Chat transcript stack: a flipped stack so origin.y = 0 is the TOP.
@@ -54,11 +282,11 @@ final class NotchStackView: NSStackView {
 
 final class MoveHandle: NSView {
     override func mouseDown(with event: NSEvent) {
-        (window as? KeyableWindow)?.beginMove(startMouse: NSEvent.mouseLocation)
+        (window as? KeyablePanel)?.beginMove(startMouse: NSEvent.mouseLocation)
     }
 }
 
-extension KeyableWindow {
+extension KeyablePanel {
     // Replaces the old edge-resize loop: same tracking pattern, but only translates
     // the frame (sides/corners MOVE the window; resizing is gone by design).
     // NOTE: pump the app event queue with nextEvent(matching:) — NSApp.currentEvent
@@ -419,7 +647,7 @@ final class NotchCatcher: NSPanel {
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    var window: KeyableWindow?
+    var window: KeyablePanel?
     var notchWindow: NotchCatcher?
     var panelVisible = false
     var isAnimating = false
@@ -474,8 +702,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var refreshingTranscript = false
     var streamingWrap: NSView? = nil
     var streamingField: SelectableTextView? = nil
-    var statusRow: NSView? = nil
+    var statusOverlay: NSView? = nil
     var statusLabel: NSTextField? = nil
+    var statusDots: TypingDotsView? = nil
+    var clip: NSView? = nil
+    var bar: NSStackView? = nil
+    var bottomZone: NSStackView? = nil   // reserved strip+chip area above the input bar
+    var pendingImages: [String] = []
+    var imageStrip: NSStackView? = nil
+    var imageStripRow: NSView? = nil
     var approvalCard: NSView? = nil
     var pendingApproval: [String: Any]? = nil
     var statusFlashText: String? = nil
@@ -488,6 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         statusItem.button?.action = #selector(toggle)
         statusItem.menu = nil
         NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = buildAppMenu()   // required for ⌘V paste dispatch
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.buildWindow()
@@ -512,9 +748,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         let panelW = panelSize.width, panelH = panelSize.height
-        let w = KeyableWindow(
+        let w = KeyablePanel(
             contentRect: NSRect(x: 0, y: 0, width: panelW, height: panelH),
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered, defer: false)
         w.isReleasedWhenClosed = false
         w.level = .floating
@@ -526,6 +762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         w.isOpaque = false   // allow true transparency outside the rounded card
         w.minSize = NSSize(width: 460, height: 500)
+        w.hidesOnDeactivate = false   // v2.13: panel never auto-hides; closing is explicit
         w.delegate = self
 
         // Root: transparent shadow carrier
@@ -545,6 +782,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         clip.wantsLayer = true
         clip.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(clip)
+        self.clip = clip
         let cl = clip.layer!
         cl.cornerRadius = 18
         cl.cornerCurve = .continuous
@@ -774,14 +1012,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollInput.autohidesScrollers = true
         scrollInput.drawsBackground = false
         let tv = InputTextView()
-        // dropped image file → attach via gateway on send
+        // dropped/pasted image → thumbnail chip above the input bar (v2.7)
         tv.onImageDrop = { [weak self] path in
-            guard let self else { return }
-            var s = self.inputText.string
-            if !s.isEmpty && !s.hasSuffix(" ") { s += " " }
-            s += "MEDIA:\(path) "
-            self.inputText.string = s
-            self.growInput()
+            self?.addPendingImage(path)
         }
         tv.isRichText = false
         tv.font = NSFont.systemFont(ofSize: 13)
@@ -813,6 +1046,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         bar.alignment = .centerY
         bar.translatesAutoresizingMaskIntoConstraints = false
         clip.addSubview(bar)
+        self.bar = bar
         field.widthAnchor.constraint(equalTo: bar.widthAnchor, constant: -42).isActive = true
         send.widthAnchor.constraint(equalToConstant: 34).isActive = true
         send.heightAnchor.constraint(equalToConstant: 34).isActive = true
@@ -831,12 +1065,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             sep2.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 14),
             sep2.trailingAnchor.constraint(equalTo: clip.trailingAnchor, constant: -14),
             sep2.heightAnchor.constraint(equalToConstant: 1),
-            sep2.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -10),
+        ])
+
+        // Bottom zone (v2.14): a reserved LAYOUT row between the separator and
+        // the input bar. The image strip and the status chip live HERE, inside
+        // the layout — so when they appear the chat area SHRINKS and pushes
+        // text up, instead of the strip floating over the transcript.
+        let zone = NSStackView()
+        zone.orientation = .vertical
+        zone.alignment = .leading
+        zone.spacing = 6
+        zone.translatesAutoresizingMaskIntoConstraints = false
+        clip.addSubview(zone)
+        NSLayoutConstraint.activate([
+            zone.topAnchor.constraint(equalTo: sep2.bottomAnchor, constant: 8),
+            zone.bottomAnchor.constraint(equalTo: bar.topAnchor, constant: -8),
+            zone.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 16),
+            zone.trailingAnchor.constraint(equalTo: clip.trailingAnchor, constant: -16),
 
             bar.bottomAnchor.constraint(equalTo: clip.bottomAnchor, constant: -14),
             bar.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 16),
             bar.trailingAnchor.constraint(equalTo: clip.trailingAnchor, constant: -16),
         ])
+        bottomZone = zone
 
         w.initialFirstResponder = inputText
         window = w
@@ -1149,10 +1400,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "message.interim":
             guard isMine else { return }
             if let t = payload["text"] as? String, !t.isEmpty {
-                // sealed commentary segment: start a fresh streaming segment
-                removeStreamingBubble()
-                inflightText = t
-                updateStreamingBubble()
+                // Sealed commentary segment (or pre-nudge final answer): complete it
+                // into the transcript NOW so every segment is visible the moment it
+                // lands — mirrors the desktop's finalizeInterimAssistantMessage
+                // (interim-sealing): seal the live streaming row in place when one
+                // exists, else emit a standalone interim bubble. Prior segments are
+                // NEVER dropped.
+                if streamingWrap != nil {
+                    debugLog("interim seal (freeze live bubble): \(t.prefix(60))")
+                    sealStreamingBubble(with: t)
+                } else {
+                    debugLog("interim seal (standalone bubble): \(t.prefix(60))")
+                    clearPlaceholderIfPresent()
+                    inflightText = ""
+                    addBubble(t, role: "assistant")
+                }
+                scrollToDate()
             }
         case "message.complete":
             guard isMine else { return }
@@ -1372,17 +1635,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let raw = inputText.string.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return }
-        // Split the message into prose and an attached image path (MEDIA:token or bare path).
-        let (q, imgPaths) = extractImagePaths(raw)
-        let image = imgPaths.first
+        // Images: staged chips first, plus any MEDIA:/path tokens typed in text.
+        let (q, textImgPaths) = extractImagePaths(raw)
         let prose = q.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !prose.isEmpty || image != nil else { return }
+        let images = pendingImages + textImgPaths.filter { !pendingImages.contains($0) }
+        guard !prose.isEmpty || !images.isEmpty else { return }
         clearPlaceholderIfPresent()
         inputText.string = ""
+        pendingImages.removeAll()
+        rebuildImageStrip()
         growInput()
-        addBubble(raw, role: "user")
-        lastSentOptimistic = raw
+        addBubble(raw, role: "user", imagePaths: images)
+        lastSentOptimistic = prose.isEmpty ? "(image)" : prose
         running = true
         lastToolName = nil
         inflightText = ""
@@ -1405,11 +1669,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     // success: message.start / message.delta events drive the rest
                 }
             }
-            if let image = image {
-                self.gw.request("image.attach", ["session_id": sid, "path": image]) { _ in submit() }
-            } else {
-                submit()
+            // Attach every image, then submit once the last one lands.
+            func attachNext(_ idx: Int) {
+                guard idx < images.count else { submit(); return }
+                self.gw.request("image.attach", ["session_id": sid, "path": images[idx]]) { _ in attachNext(idx + 1) }
             }
+            attachNext(0)
         }
     }
 
@@ -1462,7 +1727,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         userScrolledUp = false   // fresh render: resume auto scroll-to-bottom
         for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
         emptyPlaceholder = nil
-        statusRow?.removeFromSuperview(); statusRow = nil
+        // The typing bubble lives in the stack — the wipe above removed it.
+        // Clear the stale refs so showTypingBubble() re-creates it (updateStatusRow below).
+        typingBubbleWrap = nil
+        typingDots = nil
+        if let ov = statusOverlay { ov.removeFromSuperview(); statusOverlay = nil; statusLabel = nil; statusDots = nil }
         approvalCard?.removeFromSuperview(); approvalCard = nil
         if msgs.isEmpty {
             showEmptyPlaceholder()
@@ -1538,10 +1807,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return (cleaned, paths)
     }
 
-    func addBubble(_ text: String, role: String, muted: Bool = false) {
+    func addBubble(_ text: String, role: String, muted: Bool = false, imagePaths extraImages: [String] = []) {
         let baseFont = NSFont.systemFont(ofSize: 12.5)
         let textColor = muted ? subText : ink
-        let (displayText, imagePaths) = extractImagePaths(text)
+        let (displayText, textImages) = extractImagePaths(text)
+        // merge: explicit staged paths + any MEDIA: tokens found in the text (deduped)
+        var imagePaths = extraImages
+        for p in textImages where !imagePaths.contains(p) { imagePaths.append(p) }
         let hasText = !displayText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         let bubble = NSView()
@@ -1630,6 +1902,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Streaming bubble (live deltas)
 
+    /// Freeze the live streaming bubble in place as a sealed segment: repaint it
+    /// with the authoritative interim text and detach it from the streaming slots
+    /// (the next message.start / delta stream builds a fresh bubble). The bubble
+    /// view stays in the stack — prior segments are never dropped.
+    func sealStreamingBubble(with text: String) {
+        guard let field = streamingField, let wrap = streamingWrap else { return }
+        field.updateText(renderMessage(text, font: NSFont.systemFont(ofSize: 12.5), color: ink))
+        // Detach from the streaming slots WITHOUT removing the wrap: the sealed
+        // segment stays; a later removeStreamingBubble() call only touches the
+        // view it created (nil here), so the sealed row is safe.
+        streamingWrap = nil
+        streamingField = nil
+        _ = wrap // keep the sealed row; it is a normal transcript row now
+        inflightText = ""
+        deltaCount = 0
+    }
+
     func removeStreamingBubble() {
         if let w = streamingWrap {
             stack.removeArrangedSubview(w)
@@ -1685,54 +1974,163 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     // MARK: Status row (thinking / running tool / waiting)
 
+    var flashGeneration = 0
+
     func flashStatus(_ t: String) {
         statusFlashText = t
         statusFlashUntil = Date().addingTimeInterval(2.5)
         updateStatusRow()
+        // BUG (v2.10): nothing re-evaluated the status after the flash window,
+        // so "Image attached ✓" stayed on screen forever. Schedule the re-check.
+        flashGeneration += 1
+        let gen = flashGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.6) { [weak self] in
+            guard let self, self.flashGeneration == gen else { return }
+            self.updateStatusRow()
+        }
     }
 
+    /// WhatsApp-style typing indicator: a small assistant-style bubble pinned
+    /// to the END of the chat (bottom of the scroll area, above the input bar),
+    /// containing three bouncing dots — exactly like WhatsApp's "typing…"
+    /// bubble. Tool/approval/flash states still use the text pill.
+    /// v2.13: while the model works, ALWAYS the WhatsApp dots bubble — no more
+    /// swapping to plain "Running a command…" text. The only text state left is
+    /// the transient flash chip (image attached, errors), styled as a blue chip.
     func updateStatusRow() {
-        let text: String?
         if running {
-            if waitingForApproval { text = "Waiting for your approval…" }
-            else if let tool = lastToolName { text = "Running \(friendlyTool(tool))…" }
-            else if waitingForInput { text = "Waiting for a reply in the Hermes app…" }
-            else { text = "Thinking…" }
+            showTypingBubble()
+            hideTextPill()
         } else if Date() < statusFlashUntil {
-            text = statusFlashText
+            hideTypingBubble()
+            showTextPill(statusFlashText ?? "")
         } else {
-            text = nil
-        }
-        if let t = text, !t.isEmpty {
-            if statusRow == nil {
-                let sp = NSProgressIndicator()
-                sp.controlSize = .small
-                sp.style = .spinning
-                sp.isDisplayedWhenStopped = false
-                sp.startAnimation(nil)
-                sp.translatesAutoresizingMaskIntoConstraints = false
-                let lbl = NSTextField(labelWithString: "")
-                lbl.font = NSFont.systemFont(ofSize: 11)
-                lbl.textColor = subText
-                lbl.translatesAutoresizingMaskIntoConstraints = false
-                let row = NSStackView(views: [sp, lbl])
-                row.orientation = .horizontal
-                row.spacing = 6
-                row.alignment = .centerY
-                row.translatesAutoresizingMaskIntoConstraints = false
-                stack.addArrangedSubview(row)
-                row.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-                statusRow = row
-                statusLabel = lbl
-            }
-            statusLabel?.stringValue = text!
-            scrollToDate()
-        } else if statusRow != nil {
-            statusRow?.removeFromSuperview()
-            statusRow = nil
-            statusLabel = nil
+            hideTypingBubble()
+            hideTextPill()
         }
         updateSendButton()
+    }
+
+    // MARK: typing bubble (dots only, WhatsApp-style)
+
+    private var typingBubbleWrap: NSView? = nil
+    private var typingDots: TypingDotsView? = nil
+
+    func showTypingBubble() {
+        hideTextPill()
+        if typingBubbleWrap == nil {
+            let dots = TypingDotsView(frame: NSRect(x: 0, y: 0, width: 34, height: 12))
+            dots.translatesAutoresizingMaskIntoConstraints = false   // BUG FIX (v2.14): without this
+            // the autoresizing mask conflicts with the centerX/centerY constraints
+            // and the dots rendered OFF-CENTER inside the bubble ("shaking dots
+            // not centered" report).
+            let bubble = NSView()
+            bubble.wantsLayer = true
+            bubble.translatesAutoresizingMaskIntoConstraints = false
+            let bl = bubble.layer!
+            bl.backgroundColor = bubbleGray.cgColor
+            bl.cornerRadius = 13
+            bl.cornerCurve = .continuous
+            bl.borderWidth = 1
+            bl.borderColor = hairline.cgColor
+            bubble.addSubview(dots)
+            NSLayoutConstraint.activate([
+                dots.centerXAnchor.constraint(equalTo: bubble.centerXAnchor),
+                dots.centerYAnchor.constraint(equalTo: bubble.centerYAnchor),
+            ])
+            let wrap = NSStackView(views: [bubble])
+            wrap.orientation = .horizontal
+            wrap.alignment = .leading
+            wrap.translatesAutoresizingMaskIntoConstraints = false
+            // WhatsApp-style typing bubble: small, at the end of the chat.
+            stack.addArrangedSubview(wrap)
+            wrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+            bubble.leadingAnchor.constraint(equalTo: wrap.leadingAnchor).isActive = true
+            NSLayoutConstraint.activate([
+                bubble.widthAnchor.constraint(equalToConstant: 54),
+                bubble.heightAnchor.constraint(equalToConstant: 26),
+            ])
+            typingBubbleWrap = wrap
+            typingDots = dots
+            scrollToDate()
+        }
+        if typingDots?.animating != true {
+            typingDots?.animating = true
+        }
+    }
+
+    func hideTypingBubble() {
+        typingDots?.animating = false
+        if let w = typingBubbleWrap {
+            stack.removeArrangedSubview(w)
+            w.removeFromSuperview()
+        }
+        typingBubbleWrap = nil
+        typingDots = nil
+    }
+
+    // MARK: text pill (tools / approvals / flashes)
+
+    func showTextPill(_ t: String) {
+        if statusOverlay == nil {
+            buildStatusOverlay()
+        }
+        statusLabel?.stringValue = t
+        if let ov = statusOverlay, ov.isHidden {
+            ov.isHidden = false
+            ov.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.15
+                ov.animator().alphaValue = 1
+            }
+        }
+    }
+
+    func hideTextPill() {
+        if let ov = statusOverlay, !ov.isHidden {
+            ov.isHidden = true
+            ov.alphaValue = 1
+        }
+    }
+
+    func buildStatusOverlay() {
+        let lbl = NSTextField(labelWithString: "")
+        lbl.font = NSFont.systemFont(ofSize: 11)
+        lbl.textColor = subText
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+
+        // Original palette restored (v2.14): gray bubble, subtle border, muted
+        // text — but now the chip lives in the bottom ZONE (a real layout row
+        // above the input bar), so it never floats over the transcript/images.
+        let pill = NSStackView(views: [lbl])
+        pill.orientation = .horizontal
+        pill.spacing = 7
+        pill.alignment = .centerY
+        pill.wantsLayer = true
+        pill.layer!.backgroundColor = bubbleGray.cgColor
+        pill.layer!.cornerRadius = 12
+        pill.layer!.cornerCurve = .continuous
+        pill.layer!.borderWidth = 1
+        pill.layer!.borderColor = hairline.cgColor
+        pill.layer!.masksToBounds = true
+        pill.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        pill.translatesAutoresizingMaskIntoConstraints = false
+
+        // Host view so the chip is bottom-left aligned within the zone row.
+        let host = NSView()
+        host.translatesAutoresizingMaskIntoConstraints = false
+        host.addSubview(pill)
+        NSLayoutConstraint.activate([
+            pill.leadingAnchor.constraint(equalTo: host.leadingAnchor),
+            pill.bottomAnchor.constraint(equalTo: host.bottomAnchor),
+        ])
+
+        if let zone = bottomZone {
+            zone.addArrangedSubview(host)
+            host.widthAnchor.constraint(equalTo: zone.widthAnchor).isActive = true
+        }
+        statusOverlay = host
+        statusLabel = lbl
     }
 
     func friendlyTool(_ name: String) -> String {
@@ -2083,13 +2481,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // removes that entire class of artifact.
         w.setFrame(final, display: false)
         w.alphaValue = 0
-        w.makeKeyAndOrderFront(nil)
+        w.makeKeyAndOrderFront(nil)   // .nonactivatingPanel: the panel becomes KEY
+        // (typing/⌘V reach it) WITHOUT activating the app — the previously-used
+        // app stays frontmost, keeps its menu bar and Dock icon, zero focus steal.
         // If AppKit expanded the window (autolayout overflow at key time), snap back.
         if w.frame.size != final.size {
             debugLog("openPanel: size drifted \(w.frame.size), resetting to \(final.size)")
             w.setFrame(final, display: true)
         }
-        NSApp.activate(ignoringOtherApps: true)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.22
             ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
@@ -2098,6 +2497,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.isAnimating = false
             self.panelVisible = true
             w.makeFirstResponder(self.inputText)
+            // v2.13 probe: while the panel is open the app must NOT be active
+            // (menu bar + Dock belong to the previously-used app) yet the panel
+            // must be the key window (keyboard focus for typing + ⌘V).
+            let kwName = NSApp.keyWindow.map { String(describing: type(of: $0)) } ?? "none"
+            let fm = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "?"
+            debugLog("v2.13 openPanel done: appActive=\(NSApp.isActive) keyWindow=\(kwName) frontmost=\(fm)")
             // make sure we're attached so the freshest transcript renders
             if self.runtimeSid == nil && self.pickedStoredId != nil {
                 self.resumeStored(self.pickedStoredId!)
@@ -2117,6 +2522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             w.alphaValue = 1
             self.isAnimating = false
             self.panelVisible = false
+            debugLog("v2.13 closePanel done (app stays .accessory forever)")
         })
     }
 
@@ -2130,6 +2536,100 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.async { (NSApp.delegate as! AppDelegate).toggle() }
             return noErr
         }, 1, &eventType, nil, nil)
+    }
+
+    // MARK: Paste funnel
+
+    /// Catch-all for ⌘V (nil-target `paste:` actions walk the responder chain and
+    /// terminate at the app delegate). Whatever holds first-responder — a read-only
+    /// bubble, the window, the input itself — the paste lands here if unhandled
+    /// earlier and is funneled into the composer's image-or-text paste. v2.6.2.
+    @objc func paste(_ sender: Any?) {
+        debugLog("paste: funneled via AppDelegate responder chain")
+        inputText.paste(sender)
+    }
+
+    // MARK: Pending image chips (paste/drop staging above the input bar)
+
+    func addPendingImage(_ path: String) {
+        guard pendingImages.count < 4 else { return }
+        pendingImages.append(path)
+        rebuildImageStrip()
+        NSSound.beep()   // audible confirmation the paste landed
+        debugLog("image staged: \(path)")
+    }
+
+    func rebuildImageStrip() {
+        imageStripRow?.removeFromSuperview()
+        imageStripRow = nil
+        imageStrip = nil
+        guard !pendingImages.isEmpty, let zone = bottomZone else { return }
+        let strip = NSStackView()
+        strip.orientation = .horizontal
+        strip.spacing = 6
+        strip.alignment = .bottom
+        strip.edgeInsets = NSEdgeInsets(top: 0, left: 0, bottom: 0, right: 0)
+        for path in pendingImages {
+            let cell = NSView()
+            cell.translatesAutoresizingMaskIntoConstraints = false
+            let iv = NSImageView()
+            iv.image = NSImage(contentsOfFile: path)
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.wantsLayer = true
+            iv.layer!.backgroundColor = fieldBg.cgColor
+            iv.layer!.cornerRadius = 8
+            iv.layer!.cornerCurve = .continuous
+            iv.layer!.masksToBounds = true
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(iv)
+            let x = NSButton(title: "✕", target: self, action: #selector(removePendingImage(_:)))
+            x.isBordered = false
+            x.font = NSFont.systemFont(ofSize: 8, weight: .bold)
+            x.contentTintColor = .white
+            x.wantsLayer = true
+            x.layer!.backgroundColor = NSColor.black.withAlphaComponent(0.55).cgColor
+            x.layer!.cornerRadius = 7
+            x.identifier = NSUserInterfaceItemIdentifier(path)
+            x.translatesAutoresizingMaskIntoConstraints = false
+            cell.addSubview(x)
+            NSLayoutConstraint.activate([
+                iv.topAnchor.constraint(equalTo: cell.topAnchor),
+                iv.leadingAnchor.constraint(equalTo: cell.leadingAnchor),
+                iv.trailingAnchor.constraint(equalTo: cell.trailingAnchor),
+                iv.bottomAnchor.constraint(equalTo: cell.bottomAnchor),
+                cell.widthAnchor.constraint(equalToConstant: 44),
+                cell.heightAnchor.constraint(equalToConstant: 44),
+                x.topAnchor.constraint(equalTo: cell.topAnchor, constant: 1),
+                x.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: 1),
+                x.widthAnchor.constraint(equalToConstant: 14),
+                x.heightAnchor.constraint(equalToConstant: 14),
+            ])
+            strip.addArrangedSubview(cell)
+        }
+        strip.translatesAutoresizingMaskIntoConstraints = false
+        // Caption lives IN the strip row (v2.15): "🖼 Image attached" sits right
+        // beside the thumbnails as part of the layout — it can never overlap the
+        // transcript because the strip is a real row in the bottom zone.
+        let caption = NSTextField(labelWithString: pendingImages.count == 1
+            ? "🖼 1 image attached"
+            : "🖼 \(pendingImages.count) images attached")
+        caption.font = NSFont.systemFont(ofSize: 11)
+        caption.textColor = subText
+        caption.translatesAutoresizingMaskIntoConstraints = false
+        strip.addArrangedSubview(caption)
+        caption.centerYAnchor.constraint(equalTo: strip.centerYAnchor).isActive = true
+        // Inside the bottom ZONE (layout row), not floating over the transcript.
+        zone.insertArrangedSubview(strip, at: 0)
+        strip.widthAnchor.constraint(lessThanOrEqualTo: zone.widthAnchor).isActive = true
+        imageStrip = strip
+        imageStripRow = strip
+    }
+
+    @objc func removePendingImage(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let idx = pendingImages.firstIndex(of: id) else { return }
+        pendingImages.remove(at: idx)
+        rebuildImageStrip()
     }
 
     // MARK: Input growth

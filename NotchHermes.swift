@@ -8,17 +8,70 @@ import SQLite3
     let line = "\(Date()) \(s)\n"
     let path = "/tmp/notchhermes/debug.txt"
     if let fh = FileHandle(forWritingAtPath: path) { fh.seekToEndOfFile(); fh.write(line.data(using: .utf8)!); fh.closeFile() }
-    else { try? line.write(toFile: path, atomically: true, encoding: .utf8) }
+    else { try? FileManager.default.createDirectory(atPath: "/tmp/notchhermes", withIntermediateDirectories: true); try? line.write(toFile: path, atomically: true, encoding: .utf8) }
 }
+
+/// JSON numbers arrive as Int, Int64, Double, or NSNumber depending on the bridge.
+func jsonInt(_ value: Any?) -> Int? {
+    switch value {
+    case let i as Int: return i
+    case let i as Int64: return Int(i)
+    case let d as Double: return Int(d)
+    case let n as NSNumber: return n.intValue
+    default: return nil
+    }
+}
+
+func jsonString(_ value: Any?) -> String? {
+    guard let s = value as? String else { return nil }
+    let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+    return t.isEmpty ? nil : t
+}
+
+func mimeForImage(_ path: String) -> String {
+    switch (path as NSString).pathExtension.lowercased() {
+    case "jpg", "jpeg": return "image/jpeg"
+    case "gif": return "image/gif"
+    case "webp": return "image/webp"
+    case "heic": return "image/heic"
+    case "bmp": return "image/bmp"
+    case "tif", "tiff": return "image/tiff"
+    default: return "image/png"
+    }
+}
+
+/// Notch open/close curve: fast out of the notch, long settle. Close uses the reverse feel.
+func notchTiming(_ opening: Bool) -> CAMediaTimingFunction {
+    opening
+        ? CAMediaTimingFunction(controlPoints: 0.16, 1, 0.3, 1)
+        : CAMediaTimingFunction(controlPoints: 0.4, 0, 1, 1)
+}
+
+let sessionClock: DateFormatter = {
+    let f = DateFormatter()
+    f.dateFormat = "HH:mm"
+    return f
+}()
 
 // MARK: - Keyable borderless window
 
 final class InputTextView: NSTextView {
     var onMouseDown: (() -> Void)?
     var onImageDrop: ((String) -> Void)?
+    var onFocus: ((Bool) -> Void)?
     override func mouseDown(with event: NSEvent) {
         super.mouseDown(with: event)
         onMouseDown?()   // fired the instant the field is clicked, before typing
+    }
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onFocus?(true) }
+        return ok
+    }
+    override func resignFirstResponder() -> Bool {
+        let ok = super.resignFirstResponder()
+        if ok { onFocus?(false) }
+        return ok
     }
     // Drag-and-drop of image files: insert a MEDIA: token instead of the default behavior
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
@@ -70,16 +123,16 @@ final class ResizeHandle: NSView {
 }
 
 extension KeyableWindow {
+    /// Live resize via the window's event queue. `currentEvent` never advances inside a
+    /// sleep loop, so the old tracker exited on the mouse-down and the edges did nothing.
     func beginResize(_ edge: ResizeHandle.Edge, startMouse: NSPoint) {
         let startFrame = frame
         var last = startFrame
-        var tracking = true
-        while tracking {
-            guard let e = NSApp.currentEvent, e.type == .leftMouseDragged || e.type == .leftMouseUp else { break }
-            if e.type == .leftMouseUp { tracking = false }
+        let minW: CGFloat = 460, minH: CGFloat = 500
+        while true {
+            guard let e = nextEvent(matching: [.leftMouseDragged, .leftMouseUp]) else { break }
             let now = NSEvent.mouseLocation
             var f = startFrame
-            let minW: CGFloat = 460, minH: CGFloat = 500
             let dx = now.x - startMouse.x
             let dy = startMouse.y - now.y
             switch edge {
@@ -101,11 +154,14 @@ extension KeyableWindow {
                 f.size.height = max(minH, startFrame.height + dy)
                 f.origin.y = startFrame.maxY - f.height
             }
-            if f != last { setFrame(f, display: true); last = f }
-            if !tracking {
-                DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.persistSize() }
+            if abs(f.width - last.width) >= 0.5 || abs(f.height - last.height) >= 0.5 || abs(f.origin.x - last.origin.x) >= 0.5 || abs(f.origin.y - last.origin.y) >= 0.5 {
+                setFrame(f, display: true)
+                last = f
             }
-            if tracking { usleep(8000) }
+            if e.type == .leftMouseUp {
+                DispatchQueue.main.async { (NSApp.delegate as? AppDelegate)?.persistSize() }
+                break
+            }
         }
     }
 }
@@ -121,35 +177,37 @@ struct SessionInfo {
 
 func loadSessions() -> [SessionInfo] {
     // Read straight from the sessions DB — no subprocess, no PATH issues.
+    // A schema that lacks `source` used to fail the filtered query and show an empty sidebar.
     let dbPath = NSHomeDirectory() + "/.hermes/state.db"
-    let rows = DatabaseHelper.query(dbPath: dbPath,
-        sql: "SELECT id, COALESCE(display_name,''), COALESCE(model,''), started_at FROM sessions WHERE COALESCE(source,'') NOT IN ('cron','subagent','kanban','tool') ORDER BY started_at DESC LIMIT 20",
-        args: [])
+    let filtered = "SELECT id, COALESCE(display_name,''), COALESCE(model,''), started_at FROM sessions WHERE COALESCE(source,'') NOT IN ('cron','subagent','kanban','tool') ORDER BY started_at DESC LIMIT 20"
+    let plain = "SELECT id, COALESCE(display_name,''), COALESCE(model,''), started_at FROM sessions ORDER BY started_at DESC LIMIT 20"
+    let rows = DatabaseHelper.query(dbPath: dbPath, sql: filtered, args: [])
+        ?? DatabaseHelper.query(dbPath: dbPath, sql: plain, args: [])
+        ?? []
     debugLog("loadSessions: \(rows.count) rows from \(dbPath)")
     return rows.compactMap { row in
         guard let id = row[0] as? String else { return nil }
         var title = row[1] as? String ?? ""
         if title.isEmpty {
-            // fall back to the first user message as title
             let t = DatabaseHelper.query(dbPath: dbPath,
                 sql: "SELECT content FROM messages WHERE session_id = ? AND role='user' ORDER BY rowid LIMIT 1",
-                args: [id])
+                args: [id]) ?? []
             title = (t.first?.first as? String) ?? id
         }
         if title.count > 26 { title = String(title.prefix(26)) + "…" }
-        let ts = row[3] as? Double ?? 0
-        let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
-        let when = ts > 0 ? fmt.string(from: Date(timeIntervalSince1970: ts)) : ""
+        let ts = (row[3] as? Double) ?? Double(jsonInt(row[3]) ?? 0)
+        let when = ts > 0 ? sessionClock.string(from: Date(timeIntervalSince1970: ts)) : ""
         return SessionInfo(id: id, title: title, preview: "", lastActive: when)
     }
 }
 
 func loadMessages(sessionID: String) -> [(role: String, text: String)] {
     let dbPath = NSHomeDirectory() + "/.hermes/state.db"
-    let db = DatabaseHelper.query(dbPath: dbPath,
-        sql: "SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user','assistant') AND COALESCE(display_kind,'') <> 'hidden' AND (active = 1 OR compacted = 1) ORDER BY rowid",
-        args: [sessionID])
+    let rich = "SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user','assistant') AND COALESCE(display_kind,'') <> 'hidden' AND (active = 1 OR compacted = 1) ORDER BY rowid"
+    let plain = "SELECT role, content FROM messages WHERE session_id = ? AND role IN ('user','assistant') ORDER BY rowid"
+    let db = DatabaseHelper.query(dbPath: dbPath, sql: rich, args: [sessionID])
+        ?? DatabaseHelper.query(dbPath: dbPath, sql: plain, args: [sessionID])
+        ?? []
     return db.compactMap { row in
         guard let role = row[0] as? String, let text = row[1] as? String,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
@@ -158,12 +216,19 @@ func loadMessages(sessionID: String) -> [(role: String, text: String)] {
 }
 
 enum DatabaseHelper {
-    static func query(dbPath: String, sql: String, args: [Any]) -> [[Any?]] {
+    /// nil means the statement failed (missing column, missing db). An empty array is a real empty result.
+    static func query(dbPath: String, sql: String, args: [Any]) -> [[Any?]]? {
         var db: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }
+            return nil
+        }
         defer { sqlite3_close(db) }
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            if let c = sqlite3_errmsg(db) { debugLog("sqlite: \(String(cString: c))") }
+            return nil
+        }
         defer { sqlite3_finalize(stmt) }
         for (i, arg) in args.enumerated() {
             if let s = arg as? String { sqlite3_bind_text(stmt, Int32(i + 1), s, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self)) }
@@ -459,6 +524,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var modelPopup = NSPopUpButton()
     var sendButton: NSButton?
     var scrollBottomButton: NSButton? = nil
+    var scrollButtonShown = false
+    var connectionDot: NSView?
+    var inputChrome: NSView?
     var currentSession: String? = nil
     var sessions: [SessionInfo] = []
     var sidebarView: NSView?
@@ -488,10 +556,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var newDraft = false                  // "＋ New" pressed: next send creates a fresh session
     var justCreated = false                // created session awaiting its first submit (blocks auto-follow)
     var followBusy = false
+    var resumeDeferred = false
     var lastAutoFollowAt = Date.distantPast
     var lastSessionsRefresh = Date.distantPast
     var sessionsRefreshPending = false
     var running = false
+    var executionGeneration: Int? = nil   // current turn; approval.respond and interrupt must name it
     var waitingForInput = false
     var waitingForApproval = false
     var lastToolName: String? = nil
@@ -503,7 +573,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusRow: NSView? = nil
     var statusLabel: NSTextField? = nil
     var approvalCard: NSView? = nil
+    var approvalButtons: [NSButton] = []
     var pendingApproval: [String: Any]? = nil
+    var lastStreamRender = Date.distantPast
     var statusFlashText: String? = nil
     var statusFlashUntil = Date.distantPast
 
@@ -576,7 +648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         cl.masksToBounds = true
         cl.backgroundColor = NSColor.white.cgColor
         cl.borderWidth = 1
-        cl.borderColor = NSColor.black.cgColor
+        cl.borderColor = NSColor.black.withAlphaComponent(0.08).cgColor
         NSLayoutConstraint.activate([
             clip.topAnchor.constraint(equalTo: root.topAnchor),
             clip.bottomAnchor.constraint(equalTo: root.bottomAnchor),
@@ -687,6 +759,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         head.translatesAutoresizingMaskIntoConstraints = false
         clip.addSubview(head)
 
+        let dot = NSView()
+        dot.wantsLayer = true
+        dot.translatesAutoresizingMaskIntoConstraints = false
+        dot.layer!.cornerRadius = 3.5
+        dot.layer!.backgroundColor = NSColor(srgbRed: 0.72, green: 0.75, blue: 0.80, alpha: 1).cgColor
+        dot.toolTip = "Hermes is not connected"
+        clip.addSubview(dot)
+        NSLayoutConstraint.activate([
+            dot.widthAnchor.constraint(equalToConstant: 7),
+            dot.heightAnchor.constraint(equalToConstant: 7),
+            dot.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 16),
+            dot.centerYAnchor.constraint(equalTo: head.centerYAnchor),
+        ])
+        connectionDot = dot
+
         // Sidebar hide/show toggle: small pill chip left of the Model picker
         let sideToggle = NSButton(title: "◧", target: self, action: #selector(toggleSidebar))
         sideToggle.isBordered = false
@@ -781,6 +868,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tv.textContainer?.widthTracksTextView = true
         tv.textContainerInset = NSSize(width: 2, height: 9)
         tv.delegate = self
+        tv.onFocus = { [weak self] focused in
+            guard let self, let layer = self.inputChrome?.layer else { return }
+            let color = (focused ? self.blue.withAlphaComponent(0.55) : self.hairline).cgColor
+            let anim = CABasicAnimation(keyPath: "borderColor")
+            anim.fromValue = layer.borderColor
+            anim.toValue = color
+            anim.duration = 0.16
+            layer.add(anim, forKey: "borderColor")
+            layer.borderColor = color
+        }
         tv.string = ""
         tv.frame = NSRect(x: 0, y: 0, width: 280, height: 50)
         scrollInput.documentView = tv
@@ -790,6 +887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollInput.trailingAnchor.constraint(equalTo: field.trailingAnchor).isActive = true
         scrollInput.bottomAnchor.constraint(equalTo: field.bottomAnchor).isActive = true
         inputText = tv
+        inputChrome = field
         scrollInputHeight = scrollInput.heightAnchor.constraint(equalToConstant: 34)
         scrollInputHeight!.isActive = true
 
@@ -804,7 +902,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         NSLayoutConstraint.activate([
             head.topAnchor.constraint(equalTo: clip.topAnchor, constant: 12),
-            head.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 20),
+            head.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor, constant: 32),
             head.trailingAnchor.constraint(equalTo: clip.trailingAnchor, constant: -14),
             head.heightAnchor.constraint(equalToConstant: 26),
 
@@ -933,12 +1031,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func toggleSidebar() {
         guard let sb = sidebarView, let wConstraint = sidebarWidth else { return }
         sidebarHidden.toggle()
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = 0.2
+        if !sidebarHidden { sb.isHidden = false }
+        NSAnimationContext.runAnimationGroup({ ctx in
+            ctx.duration = 0.32
+            ctx.timingFunction = notchTiming(true)
             ctx.allowsImplicitAnimation = true
             wConstraint.animator().constant = sidebarHidden ? 0 : 190
-            sb.isHidden = sidebarHidden
-        }
+        }, completionHandler: {
+            if self.sidebarHidden { sb.isHidden = true }
+        })
         sidebarToggle?.contentTintColor = sidebarHidden ? self.blue : self.subText
     }
 
@@ -968,8 +1069,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self else { return }
                 if let res = frame?["result"] as? [String: Any],
                    let rows = res["sessions"] as? [[String: Any]] {
-                    let fmt = DateFormatter()
-                    fmt.dateFormat = "HH:mm"
                     self.sessions = rows.compactMap { row in
                         guard let id = row["id"] as? String, !id.isEmpty else { return nil }
                         var title = row["title"] as? String ?? ""
@@ -978,9 +1077,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             title = pv.isEmpty ? "Untitled" : String(pv.prefix(24)) + "…"
                         }
                         if title.count > 26 { title = String(title.prefix(26)) + "…" }
-                        let ts = row["started_at"] as? Double ?? 0
+                        let ts = (row["started_at"] as? Double) ?? Double(jsonInt(row["started_at"]) ?? 0)
                         return SessionInfo(id: id, title: title, preview: row["preview"] as? String ?? "",
-                                           lastActive: ts > 0 ? fmt.string(from: Date(timeIntervalSince1970: ts)) : "")
+                                           lastActive: ts > 0 ? sessionClock.string(from: Date(timeIntervalSince1970: ts)) : "")
                     }
                     self.rebuildSidebar(sqliteSessions: nil)
                     self.autoFollowIfNeeded(rows)
@@ -1021,6 +1120,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             isFirst = false
             let row = SessionRow(info: s, target: self, action: #selector(sessionPicked(_:)))
+            row.applySelected(s.id == pickedStoredId || s.id == currentStoredId)
             sessionList.addArrangedSubview(row)
             row.widthAnchor.constraint(equalTo: sessionList.widthAnchor).isActive = true
         }
@@ -1096,6 +1196,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         connected = false
         running = false
         waitingForInput = false
+        waitingForApproval = false
+        pendingApproval = nil
+        executionGeneration = nil
+        removeApprovalCard()
         lastToolName = nil
         inflightText = ""
         removeStreamingBubble()
@@ -1108,6 +1212,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let type = params["type"] as? String ?? ""
         let sid = params["session_id"] as? String ?? ""
         let payload = params["payload"] as? [String: Any] ?? [:]
+        if let g = jsonInt(payload["execution_generation"]) ?? jsonInt(params["execution_generation"]),
+           sid.isEmpty || sid == runtimeSid || runtimeSid == nil,
+           g >= (executionGeneration ?? -1) {
+            executionGeneration = g
+        }
         let isMine = (sid == runtimeSid) || runtimeSid == nil
         switch type {
         case "sessions.changed":
@@ -1158,8 +1267,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             updateStatusRow()
         case "approval.request":
             guard isMine else { return }
-            waitingForApproval = true
-            showApprovalCard(payload)
+            presentApproval(payload, sessionID: sid)
+            updateStatusRow()
+        case "approval.settled":
+            let settledID = jsonString(payload["prompt_id"]) ?? jsonString(payload["request_id"])
+            let openID = jsonString(pendingApproval?["prompt_id"]) ?? jsonString(pendingApproval?["request_id"])
+            guard openID == nil || settledID == openID else { return }
+            pendingApproval = nil
+            waitingForApproval = false
+            removeApprovalCard()
             updateStatusRow()
         default:
             guard isMine else { return }
@@ -1204,24 +1320,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.refreshSessions()   // triggers auto-follow when idle
                 return
             }
-            // If an approval card is up but was answered elsewhere (Hermes app),
-            // no event fires — poll the pending queue and dismiss when it drains.
-            if self.waitingForApproval {
-                self.gw.request("approval.pending", ["session_id": sid]) { [weak self] frame in
-                    guard let self, self.waitingForApproval else { return }
-                    let list = (frame?["result"] as? [String: Any])?["approvals"] as? [[String: Any]]
-                    if let list, list.isEmpty {
-                        debugLog("poll: approval queue drained (answered elsewhere); dismissing card")
-                        self.pendingApproval = nil
-                        self.waitingForApproval = false
-                        self.removeApprovalCard()
-                        self.updateStatusRow()
-                    } else if let list, let next = list.first {
-                        self.showApprovalCard(next)   // queue moved on to the next request
-                    }
-                }
-            }
             if let row = rows.first(where: { $0["id"] as? String == sid }) {
+                if let g = jsonInt(row["execution_generation"]) { self.executionGeneration = g }
                 if let key = row["session_key"] as? String, !key.isEmpty, key != self.currentStoredId {
                     self.currentStoredId = key
                 }
@@ -1240,7 +1340,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 debugLog("poll: runtime session \(sid) gone; re-attaching")
                 self.runtimeSid = nil
                 self.currentStoredId = nil
+                self.executionGeneration = nil
                 self.running = false
+                self.waitingForApproval = false
+                self.pendingApproval = nil
+                self.removeApprovalCard()
                 self.updateStatusRow()
                 self.refreshSessions()
             }
@@ -1251,9 +1355,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func resumeStored(_ stored: String, onDone: (() -> Void)? = nil) {
         guard !followBusy else {
-            // wait for the in-flight attach, then retry once
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                self?.resumeStored(stored, onDone: onDone)
+            // One deferred retry. A recursive schedule every 0.3s piles up while the attach is in flight.
+            guard !resumeDeferred else { return }
+            resumeDeferred = true
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                guard let self else { return }
+                self.resumeDeferred = false
+                self.resumeStored(stored, onDone: onDone)
             }
             return
         }
@@ -1264,14 +1372,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.followBusy = false
             if let res = frame?["result"] as? [String: Any], let sid = res["session_id"] as? String {
                 self.runtimeSid = sid
-                self.currentStoredId = (res["resumed"] as? String) ?? stored
+                self.currentStoredId = (res["resumed"] as? String) ?? (res["stored_session_id"] as? String) ?? stored
+                if let g = jsonInt(res["execution_generation"]) { self.executionGeneration = g }
                 let st = res["status"] as? String ?? ""
-                self.running = (res["running"] as? Bool) ?? (st == "working" || st == "waiting")
-                if let ap = res["pending_approval"] as? [String: Any] {
-                    self.waitingForApproval = true
-                    self.showApprovalCard(ap)
+                self.running = (res["running"] as? Bool) ?? (st == "working" || st == "waiting" || st == "starting")
+                self.waitingForApproval = false
+                self.pendingApproval = nil
+                if let prompts = res["prompts"] as? [[String: Any]],
+                   let ap = prompts.first(where: { ($0["kind"] as? String) == "approval" }) {
+                    self.presentApproval(ap, sessionID: sid)
+                } else if let ap = res["pending_approval"] as? [String: Any] {
+                    self.presentApproval(ap, sessionID: sid)
                 } else {
-                    self.waitingForApproval = false
+                    self.removeApprovalCard()
                 }
                 debugLog("resume: \(stored) → sid \(sid), status \(st), running \(self.running)")
                 self.rerenderTranscript()
@@ -1344,7 +1457,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if running {
             if let sid = runtimeSid {
                 debugLog("interrupt \(sid)")
-                gw.request("session.interrupt", ["session_id": sid])
+                var params: [String: Any] = ["session_id": sid]
+                if let g = executionGeneration { params["execution_generation"] = g }
+                gw.request("session.interrupt", params)
             }
             return
         }
@@ -1375,27 +1490,84 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateStatusRow()
         let text = prose.isEmpty ? "Describe the attached image." : prose
         ensureRuntime { [weak self] in
-            guard let self, let sid = self.runtimeSid else { return }
-            let submit: () -> Void = { [weak self] in
-                guard let self else { return }
-                self.justCreated = false
-                self.gw.request("prompt.submit", ["session_id": sid, "text": text, "queued": true]) { [weak self] frame in
-                    guard let self else { return }
-                    if let err = frame?["error"] as? [String: Any] {
-                        debugLog("submit error: \(err)")
-                        self.addBubble("⚠️ \(err["message"] ?? "send failed")", role: "assistant", muted: true)
-                        self.running = false
-                        self.updateStatusRow()
-                    }
-                    // success: message.start / message.delta events drive the rest
-                }
+            guard let self else { return }
+            guard let sid = self.runtimeSid else {
+                self.failSend("Couldn't open a Hermes session")
+                return
             }
-            if let image = image {
-                self.gw.request("image.attach", ["session_id": sid, "path": image]) { _ in submit() }
+            self.justCreated = false
+            if let image {
+                self.stageImage(sid: sid, path: image) { [weak self] staged in
+                    self?.submitTurn(sid: sid, text: text, image: image, attachments: staged, modern: true)
+                }
             } else {
-                submit()
+                self.submitTurn(sid: sid, text: text, image: nil, attachments: nil, modern: true)
             }
         }
+    }
+
+    /// Current Hermes admits a prompt only when it carries `submission_id`, and reads images
+    /// from `attachments` (a staged path from `image.attach_bytes`). An older gateway rejects
+    /// those keys, so a single invalid_params falls back to `image.attach` + a bare submit.
+    func submitTurn(sid: String, text: String, image: String?, attachments: [[String: String]]?, modern: Bool) {
+        var params: [String: Any] = ["session_id": sid, "text": text, "queued": true]
+        if modern { params["submission_id"] = UUID().uuidString.lowercased() }
+        if let attachments, !attachments.isEmpty { params["attachments"] = attachments }
+        gw.request("prompt.submit", params) { [weak self] frame in
+            guard let self else { return }
+            guard let err = frame?["error"] as? [String: Any] else { return }
+            let blob = String(describing: err).lowercased()
+            if modern && (blob.contains("invalid_params") || blob.contains("unknown method") || blob.contains("method not found")) {
+                debugLog("submit rejected modern payload; retrying legacy shape")
+                self.legacySubmit(sid: sid, text: text, image: image)
+                return
+            }
+            self.failSend((err["message"] as? String) ?? "send failed")
+        }
+    }
+
+    func legacySubmit(sid: String, text: String, image: String?) {
+        let go = { [weak self] in
+            guard let self else { return }
+            self.gw.request("prompt.submit", ["session_id": sid, "text": text, "queued": true]) { [weak self] frame in
+                guard let self else { return }
+                if let err = frame?["error"] as? [String: Any] {
+                    self.failSend((err["message"] as? String) ?? "send failed")
+                }
+            }
+        }
+        if let image {
+            gw.request("image.attach", ["session_id": sid, "path": image]) { _ in go() }
+        } else {
+            go()
+        }
+    }
+
+    func stageImage(sid: String, path: String, done: @escaping ([[String: String]]?) -> Void) {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)), !data.isEmpty else {
+            done([["path": path, "mime": mimeForImage(path)]])
+            return
+        }
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        gw.request("image.attach_bytes", [
+            "session_id": sid,
+            "content_base64": data.base64EncodedString(),
+            "filename": name,
+        ]) { frame in
+            if let res = frame?["result"] as? [String: Any], let staged = jsonString(res["path"]) {
+                let mime = jsonString(res["mime"]) ?? mimeForImage(path)
+                done([["path": staged, "mime": mime]])
+            } else {
+                done([["path": path, "mime": mimeForImage(path)]])
+            }
+        }
+    }
+
+    func failSend(_ message: String) {
+        debugLog("submit error: \(message)")
+        addBubble("⚠️ \(message)", role: "assistant", muted: true)
+        running = false
+        updateStatusRow()
     }
 
     // MARK: Transcript rendering
@@ -1541,16 +1713,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } else if role == "user" {
             l.backgroundColor = blueLight.cgColor
             l.borderWidth = 1
-            l.borderColor = blue.withAlphaComponent(0.45).cgColor
+            l.borderColor = blue.withAlphaComponent(0.28).cgColor
         } else {
             l.backgroundColor = bubbleGray.cgColor
             l.borderWidth = 1
-            l.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
+            l.borderColor = hairline.cgColor
         }
 
         var tf: NSTextField?
         if hasText {
-            let t = NSTextField(wrappingLabelWithString: "")
+            let t = WrappingField(wrappingLabelWithString: "")
             t.attributedStringValue = renderMessage(displayText, font: baseFont, color: textColor)
             t.font = baseFont
             t.textColor = textColor
@@ -1590,7 +1762,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             images.append(iv)
         }
         if !images.isEmpty {
-            bubble.widthAnchor.constraint(equalToConstant: 334).isActive = true
+            bubble.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
         }
         var prevAnchor = hasText ? tf!.bottomAnchor : bubble.topAnchor
         var gap: CGFloat = 9
@@ -1618,7 +1790,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         wrap.translatesAutoresizingMaskIntoConstraints = false
         stack.addArrangedSubview(wrap)
         wrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+        bubble.widthAnchor.constraint(lessThanOrEqualTo: wrap.widthAnchor, constant: -4).isActive = true
+        bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 460).isActive = true
         scrollToDate()
     }
 
@@ -1647,8 +1820,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             l.masksToBounds = true
             l.backgroundColor = bubbleGray.cgColor
             l.borderWidth = 1
-            l.borderColor = NSColor.black.withAlphaComponent(0.55).cgColor
-            let t = NSTextField(wrappingLabelWithString: "")
+            l.borderColor = hairline.cgColor
+            let t = WrappingField(wrappingLabelWithString: "")
             t.font = baseFont
             t.textColor = ink
             t.translatesAutoresizingMaskIntoConstraints = false
@@ -1673,17 +1846,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             stack.addArrangedSubview(wrap)
             wrap.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
             bubble.leadingAnchor.constraint(equalTo: wrap.leadingAnchor).isActive = true
-            bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+            bubble.widthAnchor.constraint(lessThanOrEqualTo: wrap.widthAnchor, constant: -4).isActive = true
+            bubble.widthAnchor.constraint(lessThanOrEqualToConstant: 460).isActive = true
             streamingWrap = wrap
             streamingField = t
         }
-        // re-render the accumulated stream; throttle markdown re-parsing on very long streams
-        let heavy = inflightText.count > 2000 && (deltaCount % 8) != 0
-        if !heavy {
-            let txt = inflightText.isEmpty ? "…" : inflightText
-            streamingField?.attributedStringValue = renderMessage(txt, font: NSFont.systemFont(ofSize: 12.5), color: ink)
-            scrollToDate()
-        }
+        // Markdown on every token stalls the main thread. Paint at most ~12 times a second;
+        // message.complete re-renders the finished reply from the transcript.
+        let now = Date()
+        guard now.timeIntervalSince(lastStreamRender) > 0.08 || inflightText.count < 48 else { return }
+        lastStreamRender = now
+        let txt = inflightText.isEmpty ? "…" : inflightText
+        streamingField?.attributedStringValue = renderMessage(txt, font: NSFont.systemFont(ofSize: 12.5), color: ink)
+        scrollToDate()
     }
 
     // MARK: Status row (thinking / running tool / waiting)
@@ -1780,6 +1955,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             b.isEnabled = connected
             b.layer?.backgroundColor = (connected ? blue : NSColor(srgbRed: 0.72, green: 0.75, blue: 0.80, alpha: 1)).cgColor
         }
+        let dot = connected ? NSColor(srgbRed: 0.18, green: 0.72, blue: 0.42, alpha: 1) : NSColor(srgbRed: 0.72, green: 0.75, blue: 0.80, alpha: 1)
+        connectionDot?.layer?.backgroundColor = dot.cgColor
+        connectionDot?.toolTip = connected ? "Connected to Hermes" : "Hermes is not connected — open the Hermes app"
     }
 
     // MARK: Permission card
@@ -1790,6 +1968,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             c.removeFromSuperview()
         }
         approvalCard = nil
+        approvalButtons = []
+    }
+
+    /// Keep prompt_id, execution_generation, and session_id on the card. The gateway
+    /// rejects any approval.respond that is not exactly those three plus `choice`.
+    func presentApproval(_ raw: [String: Any], sessionID: String) {
+        var p = raw
+        if jsonString(p["prompt_id"]) == nil, let rid = jsonString(p["request_id"]) {
+            p["prompt_id"] = rid
+        }
+        if jsonInt(p["execution_generation"]) == nil, let g = executionGeneration {
+            p["execution_generation"] = g
+        }
+        if jsonString(p["session_id"]) == nil, !sessionID.isEmpty {
+            p["session_id"] = sessionID
+        } else if jsonString(p["session_id"]) == nil, let sid = runtimeSid {
+            p["session_id"] = sid
+        }
+        if let g = jsonInt(p["execution_generation"]) { executionGeneration = g }
+        waitingForApproval = true
+        showApprovalCard(p)
     }
 
     func showApprovalCard(_ p: [String: Any]) {
@@ -1821,7 +2020,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             cmdBox.layer!.backgroundColor = fieldBg.cgColor
             cmdBox.layer!.cornerRadius = 8
             cmdBox.layer!.cornerCurve = .continuous
-            let cmdLabel = NSTextField(wrappingLabelWithString: cmd)
+            let cmdLabel = WrappingField(wrappingLabelWithString: cmd)
             cmdLabel.font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
             cmdLabel.textColor = ink
             cmdLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1848,22 +2047,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             inner.append(d)
         }
 
-        // Buttons from the offered choices
-        let choices = (p["choices"] as? [String]) ?? ["once", "session", "always", "deny"]
+        // `once` and `deny` are always legal. Session / always only when the prompt offers them —
+        // the gateway refuses a choice that is not in this list.
+        let choices = (p["choices"] as? [String]) ?? ["once", "deny"]
         let titles = ["once": "Allow", "session": "Allow this session", "always": "Always allow", "deny": "Deny"]
-        let btns: [NSButton] = ["once", "session", "always", "deny"].compactMap { (choice: String) -> NSButton? in
+        let btns: [NSButton] = ["once", "session", "always", "deny"].compactMap { choice -> NSButton? in
             guard choices.contains(choice), let t = titles[choice] else { return nil }
-            let b = NSButton(title: t, target: self, action: #selector(approveClicked(_:)))
-            b.bezelStyle = choice == "deny" ? .rounded : .push
-            b.font = NSFont.systemFont(ofSize: 11, weight: choice == "deny" ? .regular : .medium)
-            b.identifier = NSUserInterfaceItemIdentifier(choice)
-            b.translatesAutoresizingMaskIntoConstraints = false
-            return b
+            return self.approvalButton(t, choice: choice, primary: choice == "once")
         }
+        approvalButtons = btns
         if !btns.isEmpty {
             let row = NSStackView(views: btns)
             row.orientation = .horizontal
             row.spacing = 8
+            row.alignment = .centerY
             row.translatesAutoresizingMaskIntoConstraints = false
             inner.append(row)
         }
@@ -1883,44 +2080,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stack.addArrangedSubview(card)
         card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         approvalCard = card
+        card.alphaValue = 0
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.22
+            ctx.timingFunction = notchTiming(true)
+            card.animator().alphaValue = 1
+        }
         scrollToDate()
-        debugLog("approval card shown: \(p["request_id"] ?? "?")")
+        debugLog("approval card shown: prompt=\(p["prompt_id"] ?? "?") gen=\(p["execution_generation"] ?? "?")")
+    }
+
+    func approvalButton(_ title: String, choice: String, primary: Bool) -> NSButton {
+        let font = NSFont.systemFont(ofSize: 12, weight: primary ? .semibold : .medium)
+        let deny = choice == "deny"
+        let tint: NSColor = primary ? .white : (deny
+            ? NSColor(srgbRed: 0.62, green: 0.22, blue: 0.18, alpha: 1)
+            : ink)
+        let b = NSButton(title: title, target: self, action: #selector(approveClicked(_:)))
+        let cell = PadCell(textCell: title)
+        cell.font = font
+        b.cell = cell
+        b.setButtonType(.momentaryPushIn)
+        b.isBordered = false
+        b.font = font
+        b.title = title
+        b.target = self
+        b.action = #selector(approveClicked(_:))
+        b.contentTintColor = tint
+        b.wantsLayer = true
+        b.layer!.backgroundColor = (primary ? blue : fieldBg).cgColor
+        b.layer!.cornerRadius = 8
+        b.layer!.cornerCurve = .continuous
+        if !primary {
+            b.layer!.borderWidth = 1
+            b.layer!.borderColor = hairline.cgColor
+        }
+        b.identifier = NSUserInterfaceItemIdentifier(choice)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        let titleWidth = (title as NSString).size(withAttributes: [.font: font]).width
+        b.widthAnchor.constraint(equalToConstant: ceil(titleWidth) + 28).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        return b
     }
 
     @objc func approveClicked(_ sender: NSButton) {
-        guard let p = pendingApproval,
-              let rid = p["request_id"] as? String,
-              let choice = sender.identifier?.rawValue else { return }
-        let sid = runtimeSid ?? ""
-        debugLog("approval respond: \(choice) for \(rid)")
-        // disable further clicks on this card
-        if let card = approvalCard {
-            for v in card.subviews {
-                for sv in (v as? NSStackView)?.views ?? [] {
-                    (sv as? NSButton)?.isEnabled = false
-                }
-            }
+        guard let p = pendingApproval, let choice = sender.identifier?.rawValue else { return }
+        guard let promptID = jsonString(p["prompt_id"]) ?? jsonString(p["request_id"]),
+              let generation = jsonInt(p["execution_generation"]) else {
+            flashStatus("Couldn't grant that — the request was missing an id")
+            debugLog("approval missing prompt_id or execution_generation: \(p.keys.sorted())")
+            return
         }
-        gw.request("approval.respond", ["session_id": sid, "request_id": rid, "choice": choice]) { [weak self] _ in
+        let sid = jsonString(p["session_id"]) ?? runtimeSid ?? ""
+        guard !sid.isEmpty else {
+            flashStatus("No live session to approve")
+            return
+        }
+        debugLog("approval respond: \(choice) prompt=\(promptID) gen=\(generation)")
+        for b in approvalButtons { b.isEnabled = false }
+        // The gateway accepts exactly these four keys. `request_id` alone is rejected,
+        // which is why Allow used to dismiss the card without letting the command run.
+        let params: [String: Any] = [
+            "session_id": sid,
+            "execution_generation": generation,
+            "prompt_id": promptID,
+            "choice": choice,
+        ]
+        gw.request("approval.respond", params) { [weak self] frame in
             guard let self else { return }
+            if frame == nil {
+                for b in self.approvalButtons { b.isEnabled = true }
+                self.flashStatus("Hermes didn't answer — try Allow again")
+                return
+            }
+            if let err = frame?["error"] as? [String: Any] {
+                debugLog("approval error: \(err)")
+                for b in self.approvalButtons { b.isEnabled = true }
+                let msg = (err["message"] as? String) ?? "Permission wasn't granted"
+                self.flashStatus(msg)
+                return
+            }
+            let status = ((frame?["result"] as? [String: Any])?["status"] as? String) ?? "resolved"
+            debugLog("approval \(status): \(choice)")
             self.pendingApproval = nil
             self.waitingForApproval = false
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                guard let self else { return }
-                self.removeApprovalCard()
-                self.updateStatusRow()
-                // if more approvals are queued, surface the next one
-                self.gw.request("approval.pending", ["session_id": self.runtimeSid ?? ""]) { [weak self] frame in
-                    guard let self else { return }
-                    if let res = frame?["result"] as? [String: Any],
-                       let list = res["approvals"] as? [[String: Any]],
-                       let next = list.first {
-                        self.waitingForApproval = true
-                        self.showApprovalCard(next)
-                        self.updateStatusRow()
-                    }
-                }
+            self.removeApprovalCard()
+            if choice == "deny" {
+                self.flashStatus("Denied")
+            } else if !self.running {
+                self.flashStatus(choice == "once" ? "Allowed" : "Allowed")
             }
+            self.updateStatusRow()
         }
     }
 
@@ -1951,9 +2201,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let maxOff = max(0, stack.frame.height - contentH + 12)
         let atBottom = maxOff - cur < 40
         let shouldShow = !atBottom
-        if btn.isHidden == shouldShow {
-            btn.isHidden = !shouldShow
-            btn.alphaValue = shouldShow ? 1 : 0
+        guard shouldShow != scrollButtonShown else { return }
+        scrollButtonShown = shouldShow
+        if shouldShow {
+            btn.isHidden = false
+            btn.alphaValue = 0
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration = 0.18
+                ctx.timingFunction = notchTiming(true)
+                btn.animator().alphaValue = 1
+            }
+        } else {
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.14
+                btn.animator().alphaValue = 0
+            }, completionHandler: {
+                if !self.scrollButtonShown { btn.isHidden = true }
+            })
         }
     }
 
@@ -2023,22 +2287,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isAnimating = true
         let final = notchFrame()
         scheduleSessionsRefresh()
-        // start just above the notch, invisible
+        // Size stays constant so Auto Layout doesn't reflow every frame; only the origin moves.
+        // The shadow is the expensive part of a moving translucent window, so it comes back at rest.
         let start = NSRect(origin: NSPoint(x: final.origin.x, y: final.maxY), size: final.size)
+        w.hasShadow = false
         w.setFrame(start, display: false)
         w.alphaValue = 0
+        w.layoutIfNeeded()
         w.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.28
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            ctx.duration = 0.42
+            ctx.timingFunction = notchTiming(true)
             w.animator().setFrame(final, display: true)
             w.animator().alphaValue = 1
         }, completionHandler: {
+            w.hasShadow = true
+            w.invalidateShadow()
             self.isAnimating = false
             self.panelVisible = true
             w.makeFirstResponder(self.inputText)
-            // make sure we're attached so the freshest transcript renders
             if self.runtimeSid == nil && self.pickedStoredId != nil {
                 self.resumeStored(self.pickedStoredId!)
             }
@@ -2050,15 +2318,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isAnimating = true
         let final = notchFrame()
         let up = NSRect(origin: NSPoint(x: final.origin.x, y: final.maxY), size: final.size)
+        w.hasShadow = false
         NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = 0.22
-            ctx.timingFunction = CAMediaTimingFunction(name: .easeIn)
+            ctx.duration = 0.32
+            ctx.timingFunction = notchTiming(false)
             w.animator().setFrame(up, display: true)
             w.animator().alphaValue = 0
         }, completionHandler: {
             w.orderOut(nil)
             w.setFrame(final, display: false)
             w.alphaValue = 0
+            w.hasShadow = true
             self.isAnimating = false
             self.panelVisible = false
         })
@@ -2089,19 +2359,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 }
 
+/// Horizontal padding for borderless buttons. NSButton has no content insets.
+final class PadCell: NSButtonCell {
+    override func titleRect(forBounds rect: NSRect) -> NSRect {
+        let inset = rect.insetBy(dx: 12, dy: 2)
+        var title = super.titleRect(forBounds: inset)
+        let width = attributedTitle.size().width
+        title.origin.x = inset.midX - width / 2
+        title.size.width = width
+        return title
+    }
+}
+
+/// Keeps wrapped text inside the bubble instead of letting it run into the rounded corners.
+final class WrappingField: NSTextField {
+    override func layout() {
+        let width = bounds.width
+        if width > 8, abs(preferredMaxLayoutWidth - width) > 0.5 {
+            preferredMaxLayoutWidth = width
+        }
+        super.layout()
+    }
+}
+
 final class SessionRow: NSButton {
     let info: SessionInfo
+    private var selected = false
+    private let selectedBg = NSColor(srgbRed: 0.88, green: 0.92, blue: 0.99, alpha: 1).cgColor
+    private let hoverBg = NSColor(srgbRed: 0.93, green: 0.94, blue: 0.96, alpha: 1).cgColor
     override func resetCursorRects() { addCursorRect(bounds, cursor: .pointingHand) }
     override var intrinsicContentSize: NSSize {
-        get { NSSize(width: 174, height: 24) }
+        get { NSSize(width: 174, height: 26) }
         set {}
+    }
+    func applySelected(_ on: Bool) {
+        selected = on
+        layer?.backgroundColor = on ? selectedBg : NSColor.clear.cgColor
     }
     init(info: SessionInfo, target: AnyObject?, action: Selector) {
         self.info = info
         let title = info.title.count > 24 ? String(info.title.prefix(24)) + "…" : info.title
         super.init(frame: .zero)
         let attr: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 11.5),
+            .font: NSFont.systemFont(ofSize: 12),
             .foregroundColor: NSColor(srgbRed: 0.18, green: 0.2, blue: 0.24, alpha: 1),
         ]
         self.attributedTitle = NSAttributedString(string: title, attributes: attr)
@@ -2112,13 +2412,17 @@ final class SessionRow: NSButton {
         self.layer!.cornerRadius = 7
         self.layer!.cornerCurve = .continuous
         self.translatesAutoresizingMaskIntoConstraints = false
-        self.heightAnchor.constraint(equalToConstant: 24).isActive = true
+        self.heightAnchor.constraint(equalToConstant: 26).isActive = true
         self.imagePosition = .noImage
         self.lineBreakMode = .byTruncatingTail
     }
     required init?(coder: NSCoder) { fatalError() }
-    override func mouseEntered(with event: NSEvent) { layer!.backgroundColor = NSColor(srgbRed: 0.92, green: 0.93, blue: 0.96, alpha: 1).cgColor }
-    override func mouseExited(with event: NSEvent) { layer!.backgroundColor = NSColor.clear.cgColor }
+    override func mouseEntered(with event: NSEvent) {
+        if !selected { layer?.backgroundColor = hoverBg }
+    }
+    override func mouseExited(with event: NSEvent) {
+        layer?.backgroundColor = selected ? selectedBg : NSColor.clear.cgColor
+    }
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         for ta in trackingAreas { removeTrackingArea(ta) }

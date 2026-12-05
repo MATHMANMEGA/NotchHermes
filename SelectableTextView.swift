@@ -104,14 +104,10 @@ final class SelectableTextView: NSTextView, NSTextViewDelegate {
             layoutManager?.ensureLayout(for: c)
             invalidateIntrinsicContentSize()
         }
-        // CLIP AUDIT: does the laid-out text exceed the view bounds?
-        if let c = textContainer, let lm = layoutManager, bounds.width > 0 {
-            lm.ensureLayout(for: c)
-            let used = lm.usedRect(for: c)
-            if used.height > bounds.height + 0.5 || used.width > bounds.width + 0.5 {
-                debugLog("CLIP: text \(Int(used.width))x\(Int(used.height)) > view \(Int(bounds.width))x\(Int(bounds.height)) '\(String(string.prefix(40)))'")
-            }
-        }
+        // (v2.20: the CLIP AUDIT logger was removed — it did synchronous file
+        // I/O inside EVERY bubble layout pass (1000+ log lines during one
+        // streaming session), a direct main-thread stutter source. The width
+        // re-invalidation above already fixes the underlying clip issue.)
     }
 
     // stay read-only

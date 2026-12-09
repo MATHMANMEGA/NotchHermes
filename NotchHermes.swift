@@ -20,6 +20,17 @@ import SQLite3
 // top of the screen", and the unfold sliver was completely hidden behind it.
 let kShadowMargin: CGFloat = 22
 
+// v2.25: the Hermes wing logo — the same blue wing the desktop app shows on a
+// new chat (artwork-wing), bundled as a transparent PNG in
+// Contents/Resources/wing.png. nil when the asset is missing; callers fall
+// back to the old ⌬ text glyph.
+let wingLogoImage: NSImage? = {
+    guard let p = Bundle.main.path(forResource: "wing", ofType: "png") else { return nil }
+    return NSImage(contentsOfFile: p)
+}()
+/// Pixel aspect of the bundled wing.png (1463 × 622) — keeps the icon undistorted.
+let wingAspect: CGFloat = 1463.0 / 622.0
+
 /// JSON numbers arrive as Int, Int64, Double, or NSNumber depending on the bridge.
 func jsonInt(_ value: Any?) -> Int? {
     switch value {
@@ -576,7 +587,7 @@ enum DatabaseHelper {
 /// Port + token are discovered from the running backend process each (re)connect,
 /// so a desktop-app restart is followed transparently.
 final class GatewayClient {
-    struct BackendInfo { let port: Int; let token: String }
+    struct BackendInfo { let port: Int; let token: String; var ticketAuth = false }
 
     private let queue = DispatchQueue(label: "notchhermes.gateway")
     private var session: URLSession!
@@ -608,9 +619,22 @@ final class GatewayClient {
                 scheduleReconnect()
                 return
             }
-            debugLog("gateway: connecting to 127.0.0.1:\(found.port)")
-            let url = URL(string: "ws://127.0.0.1:\(found.port)/api/ws?token=\(found.token)")!
-            let t = session.webSocketTask(with: url)
+            debugLog("gateway: connecting to 127.0.0.1:\(found.port)\(found.ticketAuth ? " (gateway ticket auth)" : "")")
+            // v2.25: the current desktop backend is the hermes GATEWAY itself
+            // (a Dec 5 2026 `hermes update` retired the separate `hermes serve`
+            // dashboard backends). Local clients dial the gateway's /api/ws with
+            // a single-use ticket minted on the owner-only control socket,
+            // passed as WebSocket subprotocols — URL tokens are rejected there.
+            let request: URLRequest
+            if found.ticketAuth {
+                var r = URLRequest(url: URL(string: "ws://127.0.0.1:\(found.port)/api/ws")!)
+                r.setValue("hermes-gateway-v1, hermes-gateway-ticket.\(found.token)",
+                           forHTTPHeaderField: "Sec-WebSocket-Protocol")
+                request = r
+            } else {
+                request = URLRequest(url: URL(string: "ws://127.0.0.1:\(found.port)/api/ws?token=\(found.token)")!)
+            }
+            let t = session.webSocketTask(with: request)
             task = t
             t.resume()
             receiveLoop(t)
@@ -756,6 +780,11 @@ final class GatewayClient {
     }
 
     static func discoverBackend() -> BackendInfo? {
+        // 0) v2.25: the hermes gateway control socket — the CURRENT desktop
+        //    backend. Identify over ~/.hermes/gateway.sock, then mint a
+        //    single-use /api/ws ticket. Tried FIRST; the paths below are the
+        //    pre-Dec-2026 `hermes serve` backend discovery, kept as fallback.
+        if let gw = gatewayBackendViaControlSocket() { return gw }
         // 1) The desktop app's backend registry (canonical PID).
         var pids: [Int32] = []
         let ownPath = NSHomeDirectory() + "/Library/Application Support/Hermes/backend-ownership.json"
@@ -794,6 +823,86 @@ final class GatewayClient {
         let token = ns.substring(with: m.range(at: 1))
         guard let port = listenPort(pid: pid) else { return nil }
         return BackendInfo(port: port, token: token)
+    }
+
+    // MARK: v2.25 — gateway control socket (current desktop backend)
+
+    /// One JSON request → one JSON answer line over the gateway control socket
+    /// (~/.hermes/gateway.sock). The socket's peer gate (same OS user) is the
+    /// auth. Returns nil on any failure — callers fall back to legacy paths.
+    static func controlQuery(_ payload: [String: Any]) -> [String: Any]? {
+        let path = NSHomeDirectory() + "/.hermes/gateway.sock"
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        path.withCString { cPath in
+            withUnsafeMutableBytes(of: &addr.sun_path) { dest in
+                _ = strncpy(dest.baseAddress?.assumingMemoryBound(to: CChar.self), cPath, dest.count - 1)
+            }
+        }
+        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        // Never hang the connect queue: 5s ceilings on both directions.
+        var tv = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let connected = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { return nil }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let line = String(data: data, encoding: .utf8) else { return nil }
+        // Wire contract: ONE newline-terminated JSON line in, one out.
+        var sent = 0
+        let bytes = Array((line + "\n").utf8)
+        bytes.withUnsafeBufferPointer { buf in
+            while sent < buf.count {
+                let n = Darwin.send(fd, buf.baseAddress! + sent, buf.count - sent, 0)
+                if n <= 0 { return }
+                sent += n
+            }
+        }
+        guard sent == bytes.count else { return nil }
+        // One line back, then the server closes (wire contract).
+        var buf = Data()
+        var byte: UInt8 = 0
+        while buf.count < 65536 {
+            let n = recv(fd, &byte, 1, 0)
+            if n <= 0 { break }
+            if byte == 0x0A { break }
+            buf.append(byte)
+        }
+        guard !buf.isEmpty,
+              let obj = try? JSONSerialization.jsonObject(with: buf) as? [String: Any] else { return nil }
+        return obj
+    }
+
+    /// Identify the running gateway over the control socket, mint an
+    /// interactive /api/ws ticket, and hand back a ticketAuth BackendInfo.
+    static func gatewayBackendViaControlSocket() -> BackendInfo? {
+        guard let ident = controlQuery(["protocol": 1, "id": 1, "verb": "identify"]),
+              ident["ok"] as? Bool == true,
+              let result = ident["result"] as? [String: Any],
+              let origin = result["api_origin"] as? String,
+              let instance = result["instance_id"] as? String,
+              let profiles = result["served_profiles"] as? [[String: Any]],
+              let profile = (profiles.first?["profile_id"] as? String),
+              let port = origin.split(separator: ":").last.flatMap({ Int($0) })
+        else { return nil }
+        guard let tick = controlQuery(["protocol": 1, "id": 1, "verb": "session-ticket",
+                                        "params": ["profile_id": profile,
+                                                   "instance_id": instance,
+                                                   "purpose": "interactive"]]),
+              tick["ok"] as? Bool == true,
+              let tresult = tick["result"] as? [String: Any],
+              let ticket = tresult["ticket"] as? String, !ticket.isEmpty
+        else {
+            debugLog("gateway: control socket identified but ticket mint failed")
+            return nil
+        }
+        return BackendInfo(port: port, token: ticket, ticketAuth: true)
     }
 
     static func listenPort(pid: Int32) -> Int? {
@@ -903,6 +1012,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var approvalButtons: [NSButton] = []
     var pendingApproval: [String: Any]? = nil
     var lastStreamRender = Date.distantPast
+    var streamPaintTimer: Timer? = nil   // v2.25: steady-cadence streaming repaint
+    var streamDirty = false
     var statusFlashText: String? = nil
     var statusFlashUntil = Date.distantPast
 
@@ -1151,10 +1262,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sl.backgroundColor = NSColor(srgbRed: 0.965, green: 0.97, blue: 0.985, alpha: 1).cgColor
         let sidebarW: CGFloat = 190
 
-        // Sidebar header
-        let logo = NSTextField(labelWithString: "⌬ Hermes")
-        logo.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
-        logo.textColor = blue
+        // Sidebar header — v2.25: the real Hermes wing logo (was a ⌬ text glyph)
+        let logo: NSView
+        if let wing = wingLogoImage {
+            let iv = NSImageView(image: wing)
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.heightAnchor.constraint(equalToConstant: 11).isActive = true
+            iv.widthAnchor.constraint(equalToConstant: 11 * wingAspect).isActive = true
+            let label = NSTextField(labelWithString: "Hermes")
+            label.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+            label.textColor = blue
+            let h = NSStackView(views: [iv, label])
+            h.spacing = 6
+            logo = h
+        } else {
+            logo = NSTextField(labelWithString: "⌬ Hermes")
+            (logo as? NSTextField)?.font = NSFont.systemFont(ofSize: 15, weight: .semibold)
+            (logo as? NSTextField)?.textColor = blue
+        }
         let newBtn = NSButton(title: "＋ New", target: self, action: #selector(newSession))
         newBtn.isBordered = false
         newBtn.font = NSFont.systemFont(ofSize: 12, weight: .medium)
@@ -1446,10 +1572,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let v = NSView()
         v.translatesAutoresizingMaskIntoConstraints = false
 
-        let logo = NSTextField(labelWithString: "⌬")
-        logo.font = NSFont.systemFont(ofSize: 44, weight: .light)
-        logo.textColor = blue.withAlphaComponent(0.85)
-        logo.alignment = .center
+        // v2.25: the Hermes wing logo, big and centered (was a ⌬ text glyph)
+        let logo: NSView
+        if let wing = wingLogoImage {
+            let iv = NSImageView(image: wing)
+            iv.imageScaling = .scaleProportionallyUpOrDown
+            iv.translatesAutoresizingMaskIntoConstraints = false
+            iv.heightAnchor.constraint(equalToConstant: 52).isActive = true
+            iv.widthAnchor.constraint(equalToConstant: 52 * wingAspect).isActive = true
+            logo = iv
+        } else {
+            let g = NSTextField(labelWithString: "⌬")
+            g.font = NSFont.systemFont(ofSize: 44, weight: .light)
+            g.textColor = blue.withAlphaComponent(0.85)
+            g.alignment = .center
+            logo = g
+        }
 
         let wordmark = NSTextField(labelWithString: "Hermes")
         wordmark.font = NSFont.systemFont(ofSize: 22, weight: .semibold)
@@ -2003,6 +2141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         case "message.complete":
             guard isMine else { return }
             running = false
+            stopStreamPaintTimer()   // v2.25: turn over — no more stream paints
             lastToolName = nil
             waitingForInput = false
             // v2.18: SEAL the live bubble in place instead of removing it.
@@ -2465,13 +2604,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // MARK: Bubbles
 
     func renderMessage(_ raw: String, font: NSFont, color: NSColor) -> NSAttributedString {
+        // v2.25: fenced code blocks (``` / ~~~) render as distinct, copy-friendly
+        // blocks; everything else goes through the inline markdown pipeline.
+        if raw.contains("```") || raw.contains("~~~") {
+            return renderWithCodeBlocks(raw, font: font, color: color)
+        }
+        return renderInlineMessage(raw, font: font, color: color)
+    }
+
+    /// The pre-v2.25 body of renderMessage: math substitutions + inline-only
+    /// markdown + mono styling for inline code spans.
+    func renderInlineMessage(_ raw: String, font: NSFont, color: NSColor) -> NSAttributedString {
         var s = raw
         let math: [(String, String)] = [
-            ("\\sqrt", "√"), ("\\times", "×"), ("\\div", "÷"), ("\\pm", "±"),
-            ("\\cdot", "·"), ("\\infty", "∞"), ("\\pi", "π"), ("\\alpha", "α"),
-            ("\\beta", "β"), ("\\theta", "θ"), ("\\Delta", "Δ"), ("\\neq", "≠"),
-            ("\\approx", "≈"), ("\\leq", "≤"), ("\\geq", "≥"), ("\\sum", "∑"),
-            ("\\int", "∫"), ("\\rightarrow", "→"), ("\\to", "→"),
+            ("\\sqrt", "√"), ("\\times", "×"), ("\\div", "÷"),
+            ("\\pm", "±"), ("\\cdot", "·"), ("\\infty", "∞"), ("\\pi", "π"),
+            ("\\alpha", "α"), ("\\beta", "β"), ("\\theta", "θ"), ("\\Delta", "Δ"),
+            ("\\neq", "≠"), ("\\approx", "≈"), ("\\leq", "≤"), ("\\geq", "≥"),
+            ("\\sum", "∑"), ("\\int", "∫"), ("\\rightarrow", "→"), ("\\to", "→"),
             ("^{2}", "²"), ("^{3}", "³"), ("^2", "²"), ("^3", "³"),
             ("_{2}", "₂"), ("_{3}", "₃"),
         ]
@@ -2484,7 +2634,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                             baseURL: nil)
             let out = NSMutableAttributedString(attributedString: md)
             let mono = NSFont.monospacedSystemFont(ofSize: font.pointSize - 0.5, weight: .regular)
-            let codeBg = NSColor.black.withAlphaComponent(0.07)
+            let codeBg = NSColor(srgbRed: 0.90, green: 0.92, blue: 0.965, alpha: 1)
             let full = NSRange(location: 0, length: out.length)
             out.enumerateAttribute(.font, in: full) { v, r, _ in
                 if let f = v as? NSFont, f.fontName.contains("Courier") || f.fontName.contains("Mono") {
@@ -2496,6 +2646,88 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         } catch {
             return NSAttributedString(string: raw, attributes: [.font: font, .foregroundColor: color])
         }
+    }
+
+    /// v2.25: split the raw text on fenced code blocks; prose goes through the
+    /// inline pipeline, each code fence becomes a padded monospace block with
+    /// its own tinted background so copy-paste sections stand out at a glance.
+    func renderWithCodeBlocks(_ raw: String, font: NSFont, color: NSColor) -> NSAttributedString {
+        let out = NSMutableAttributedString()
+        // The fence line itself is dropped, so each appended segment must start
+        // on a fresh line — otherwise the block's pad rows fuse into the prose
+        // line above/below (verified broken in the v2.25 headless test).
+        func push(_ segment: NSAttributedString) {
+            if out.length > 0 {
+                out.append(NSAttributedString(string: "\n", attributes: [.font: font]))
+            }
+            out.append(segment)
+        }
+        var prose: [String] = []
+        var code: [String]? = nil
+        var fence = ""
+        for line in raw.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if code == nil, t.hasPrefix("```") || t.hasPrefix("~~~") {
+                let joined = prose.joined(separator: "\n")
+                if !joined.trimmingCharacters(in: .whitespaces).isEmpty {
+                    push(renderInlineMessage(joined, font: font, color: color))
+                }
+                prose = []
+                code = []
+                fence = String(t.prefix(3))
+            } else if code != nil, t.hasPrefix(fence) {
+                push(attributedCodeBlock(code!.joined(separator: "\n"), color: color))
+                code = nil
+            } else if code != nil {
+                code!.append(line)
+            } else {
+                prose.append(line)
+            }
+        }
+        if let c = code {
+            // Unterminated fence (mid-stream): show the partial code as a block already.
+            push(attributedCodeBlock(c.joined(separator: "\n"), color: color))
+        } else if !prose.isEmpty {
+            let joined = prose.joined(separator: "\n")
+            if !joined.trimmingCharacters(in: .whitespaces).isEmpty {
+                push(renderInlineMessage(joined, font: font, color: color))
+            }
+        }
+        return out
+    }
+
+    /// One fenced code block, styled for easy reading + copying: monospace,
+    /// soft blue-gray background, 2-space text inset, breathing room above and
+    /// below. Lines are space-padded to the block width (monospace ⇒ exact) so
+    /// the background paints a clean rectangle; padding is skipped when a line
+    /// is too long to fit un-wrapped anyway.
+    func attributedCodeBlock(_ code: String, color: NSColor) -> NSAttributedString {
+        let mono = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        let bg = NSColor(srgbRed: 0.925, green: 0.935, blue: 0.972, alpha: 1)
+        let lines = code.components(separatedBy: "\n")
+        let maxLen = lines.map { $0.count }.max() ?? 0
+        var rows: [String]
+        if maxLen + 2 <= 42 {
+            rows = lines.map { line in
+                let l = "  " + line
+                return l.count < maxLen + 2 ? l + String(repeating: " ", count: maxLen + 2 - l.count) : l
+            }
+            let pad = String(repeating: " ", count: maxLen + 2)
+            rows.insert(pad, at: 0)
+            rows.append(pad)
+        } else {
+            rows = lines.map { "  " + $0 }
+            rows.insert("  ", at: 0)
+            rows.append("  ")
+        }
+        let ps = NSMutableParagraphStyle()
+        ps.lineSpacing = 1
+        return NSAttributedString(string: rows.joined(separator: "\n"), attributes: [
+            .font: mono,
+            .backgroundColor: bg,
+            .paragraphStyle: ps,
+            .foregroundColor: color,
+        ])
     }
 
     func extractImagePaths(_ text: String) -> (String, [String]) {
@@ -2637,10 +2869,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         _ = wrap // keep the sealed row; it is a normal transcript row now
         inflightText = ""
         deltaCount = 0
+        stopStreamPaintTimer()   // v2.25: sealed — the steady stream timer ends here
         ensureTypingBubbleAtBottom()   // v2.16: dots drop below the sealed segment
     }
 
     func removeStreamingBubble() {
+        stopStreamPaintTimer()   // v2.25: no live stream anymore
         if let w = streamingWrap {
             stack.removeArrangedSubview(w)
             w.removeFromSuperview()
@@ -2690,15 +2924,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             // appended AFTER the dots — move the dots below it so text never
             // generates underneath the typing animation.
         }
-        // v2.20: TIME-coalesced streaming repaint (ours) at 50ms is superseded by
-        // the PR's 12fps throttle — same idea, simpler: skip markdown re-parse on
-        // most tokens; message.complete re-renders the finished reply from the DB.
-        let now = Date()
-        guard now.timeIntervalSince(lastStreamRender) > 0.08 || inflightText.count < 48 else { return }
-        lastStreamRender = now
+        // v2.25: deltas only mark dirty; a steady ~30Hz paint timer renders the
+        // accumulated text, so typing advances at an EVEN rhythm instead of
+        // burst → pause → burst (the old event-driven throttle made the text
+        // visibly stutter). The very first fragment paints immediately so the
+        // reply appears the moment it starts.
+        if inflightText.count < 64 {
+            streamDirty = false
+            paintStreamingBubble()
+        } else {
+            streamDirty = true
+            startStreamPaintTimer()
+        }
+    }
+
+    /// Repaint the live streaming bubble from `inflightText` and pin the view to
+    /// the bottom. Called by the steady stream timer and the first-fragment fast
+    /// path in `updateStreamingBubble`.
+    func paintStreamingBubble() {
         let txt = inflightText.isEmpty ? "…" : inflightText
         streamingField?.updateText(renderMessage(txt, font: NSFont.systemFont(ofSize: 12.5), color: ink))
         scrollToDate()
+    }
+
+    func startStreamPaintTimer() {
+        if streamPaintTimer != nil { return }
+        // Very long replies: slow to 12fps so full-text markdown re-parses stay
+        // cheap — still reads as continuous typing.
+        let interval: TimeInterval = inflightText.count > 12_000 ? 0.08 : 1.0 / 30.0
+        streamPaintTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            if !self.running { self.stopStreamPaintTimer(); return }
+            if self.streamDirty {
+                self.streamDirty = false
+                self.paintStreamingBubble()
+            }
+        }
+    }
+
+    func stopStreamPaintTimer() {
+        streamPaintTimer?.invalidate()
+        streamPaintTimer = nil
+        streamDirty = false
     }
     private var lastStreamPaint: Double = 0   // v2.20: streaming repaint throttle
     private var streamTailPending = false    // v2.20: trailing-edge paint scheduled
@@ -3115,13 +3382,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc func approveClicked(_ sender: NSButton) {
         guard let p = pendingApproval,
               let choice = sender.identifier?.rawValue else { return }
-        // v2.23 (PR #1): the gateway only accepts session_id + execution_generation
-        // + prompt_id + choice. The old `request_id` payload was ignored, so Allow
-        // dismissed the card without ever unblocking the running turn.
-        guard let promptID = jsonString(p["prompt_id"]) ?? jsonString(p["request_id"]),
-              let generation = jsonInt(p["execution_generation"]) else {
+        // v2.24: the gateway's approval.respond resolves by request_id (uuid hex
+        // string) + choice + session_id (methods_prompt.py). It has no
+        // execution_generation / prompt_id — the v2.23 shape was ignored and the
+        // card never unblocked the turn.
+        guard let requestID = jsonString(p["request_id"]) ?? jsonString(p["prompt_id"]) else {
             flashStatus("Couldn't grant that — the request was missing an id")
-            debugLog("approval missing prompt_id or execution_generation: \(p.keys.sorted())")
+            debugLog("approval missing request_id: \\(p.keys.sorted())")
             return
         }
         let sid = jsonString(p["session_id"]) ?? runtimeSid ?? ""
@@ -3129,7 +3396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             flashStatus("No live session to approve")
             return
         }
-        debugLog("approval respond: \(choice) prompt=\(promptID) gen=\(generation) sid=\(sid)")
+        debugLog("approval respond: \(choice) request=\(requestID) sid=\(sid)")
         // disable further clicks on this card
         for b in approvalButtons { b.isEnabled = false }
         if let card = approvalCard {
@@ -3139,7 +3406,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
             }
         }
-        respondApproval(sid: sid, promptID: promptID, generation: generation,
+        respondApproval(sid: sid, requestID: requestID,
                         choice: choice, retriesLeft: 1)
     }
 
@@ -3150,15 +3417,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     /// shows the prompt. Re-attach to the stored session for a fresh runtime sid
     /// and retry once before giving up. The card stays up until Hermes accepts
     /// the answer — dismiss only on a real resolution.
-    func respondApproval(sid: String, promptID: String, generation: Int,
+    func respondApproval(sid: String, requestID: String,
                          choice: String, retriesLeft: Int) {
         let params: [String: Any] = [
             "session_id": sid,
-            "execution_generation": generation,
-            "prompt_id": promptID,
+            "request_id": requestID,
             "choice": choice,
         ]
-        debugLog("approval respond send: choice=\(choice) prompt=\(promptID) gen=\(generation) sid=\(sid) retriesLeft=\(retriesLeft)")
+        debugLog("approval respond send: choice=\(choice) request=\(requestID) sid=\(sid) retriesLeft=\(retriesLeft)")
         gw.request("approval.respond", params) { [weak self] frame in
             guard let self else { return }
             // Accept the gateway's two success shapes: {resolved: N>0} or {status: ...}.
@@ -3166,7 +3432,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let resolved = jsonInt(result?["resolved"]) ?? 0
             let status = jsonString(result?["status"])
             if resolved > 0 || (frame?["error"] == nil && result != nil && status != "pending") {
-                debugLog("approval respond OK: \(choice) for \(promptID) (resolved \(resolved) status \(status ?? "?"))")
+                debugLog("approval respond OK: \(choice) for \(requestID) (resolved \(resolved) status \(status ?? "?"))")
                 self.pendingApproval = nil
                 self.waitingForApproval = false
                 let msg: String
@@ -3188,13 +3454,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let errDesc = frame.flatMap { ($0["error"] as? [String: Any]).map { String(describing: $0) } }
                 ?? "nil frame (socket down / timeout)"
-            debugLog("approval respond FAILED for \(promptID): \(errDesc)")
+            debugLog("approval respond FAILED for \(requestID): \(errDesc)")
             if retriesLeft > 0, let stored = self.currentStoredId, stored != "__new__" {
                 // Stale sid: re-attach to the stored session, then retry once.
                 self.resumeStored(stored) { [weak self] in
                     guard let self else { return }
                     let freshSid = self.runtimeSid ?? sid
-                    self.respondApproval(sid: freshSid, promptID: promptID, generation: generation,
+                    self.respondApproval(sid: freshSid, requestID: requestID,
                                          choice: choice, retriesLeft: retriesLeft - 1)
                 }
                 return

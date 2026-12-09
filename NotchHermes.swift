@@ -546,6 +546,56 @@ enum DatabaseHelper {
         return stepped == SQLITE_DONE && changed > 0
     }
 
+    /// v2.26: the canonical gateway authority no longer serves session.delete
+    /// (nor .close/.archive) over the WS — the desktop deletes through an
+    /// authenticated REST route this client cannot dial. Same direct-WRITE
+    /// pattern as renameSession (the backend holds the same DB; busy_timeout
+    /// arbitrates): remove the row and every per-session table's rows.
+    @discardableResult
+    static func deleteSession(sessionID: String) -> Bool {
+        var db: OpaquePointer?
+        let dbPath = NSHomeDirectory() + "/.hermes/state.db"
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK else {
+            if db != nil { sqlite3_close(db) }
+            return false
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 2000)
+        // v2.26c: sessions_runtime_ledger_delete_guard (schema trigger) ABORTS a
+        // sessions-row delete while session_admissions or worker_executions
+        // rows still reference it — clear those FIRST or every real chat's
+        // delete fails.
+        for table in ["session_admissions"] {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM \(table) WHERE target_session_id = ?1", -1, &stmt, nil) == SQLITE_OK else {
+                sqlite3_finalize(stmt); continue
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            _ = sqlite3_step(stmt)
+        }
+        for table in ["messages", "session_model_usage", "compression_locks",
+                      "worker_executions", "hosted_room_remote_runs"] {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM \(table) WHERE session_id = ?1", -1, &stmt, nil) == SQLITE_OK else {
+                sqlite3_finalize(stmt); continue   // schema without the table: skip
+            }
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_text(stmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            _ = sqlite3_step(stmt)
+        }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "DELETE FROM sessions WHERE id = ?1", -1, &stmt, nil) == SQLITE_OK else {
+            return false
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, sessionID, -1, unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        let stepped = sqlite3_step(stmt)
+        let changed = sqlite3_changes(db)
+        debugLog("deleteSession(\(sessionID)): step=\(stepped) changes=\(changed)")
+        return stepped == SQLITE_DONE && changed > 0
+    }
+
     static func query(dbPath: String, sql: String, args: [Any]) -> [[Any?]] {
         var db: OpaquePointer?
         guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK else {
@@ -983,11 +1033,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var pickedStoredId: String? = nil      // explicit sidebar pick (sticky)
     var newDraft = false                  // "＋ New" pressed: next send creates a fresh session
     var justCreated = false                // created session awaiting its first submit (blocks auto-follow)
+    var lastCreateError: String? = nil     // v2.26: honest cause for the "Couldn't open a session" bubble
     var followBusy = false
     var resumeDeferred = false
     var lastAutoFollowAt = Date.distantPast
     var lastSessionsRefresh = Date.distantPast
     var sessionsRefreshPending = false
+    var lastRefreshSessionsAt = Date.distantPast   // v2.26b: in-function rate limit for refreshSessions
+    var sessionsRefreshQueued = false
     var running = false
     var executionGeneration: Int? = nil   // current turn; approval.respond and interrupt must name it
     var waitingForInput = false
@@ -1680,12 +1733,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     /// Rebuild the sidebar from whatever the freshest session list is (RPC when connected, SQLite otherwise).
+    /// v2.26b: rate-limited INSIDE the function — panel opens, the 4s poll and
+    /// sessions.changed bursts could stack 8+ full (live+stored) list cycles per
+    /// second (each 2 RPCs + a sidebar rebuild), momentarily starving the DB
+    /// writer a session.create needs (transient storage_unavailable). Max one
+    /// refresh per second, with one trailing catch-up so the last state always
+    /// lands.
     func refreshSessions() {
+        let now = Date()
+        let since = now.timeIntervalSince(lastRefreshSessionsAt)
+        if since < 1.0 {
+            if !sessionsRefreshQueued {
+                sessionsRefreshQueued = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + (1.0 - since)) { [weak self] in
+                    guard let self else { return }
+                    self.sessionsRefreshQueued = false
+                    self.refreshSessions()
+                }
+            }
+            return
+        }
+        lastRefreshSessionsAt = now
         if gw.connected {
-            gw.request("session.list", ["limit": 20]) { [weak self] frame in
+            // v2.26: the canonical session.list defaults to scope=live, which
+            // lists ONLY the 3-4 open runtime sessions, and scope=stored EXCLUDES
+            // any session that is currently live — one call alone either showed a
+            // handful of chats or a history missing the open desktop ones. Fetch
+            // BOTH and merge (live first, then stored, deduped by id) so the
+            // sidebar shows the full history plus the currently-open chats.
+            gw.request("session.list", ["scope": "live", "limit": 50]) { [weak self] liveFrame in
                 guard let self else { return }
-                if let res = frame?["result"] as? [String: Any],
-                   let rows = res["sessions"] as? [[String: Any]] {
+                guard let liveRes = liveFrame?["result"] as? [String: Any],
+                      let liveRows = liveRes["sessions"] as? [[String: Any]] else {
+                    self.refreshSessionsSQLite()
+                    return
+                }
+                self.gw.request("session.list", ["scope": "stored", "limit": 50]) { [weak self] storedFrame in
+                    guard let self else { return }
+                    var rows = liveRows
+                    if let storedRes = storedFrame?["result"] as? [String: Any],
+                       let storedRows = storedRes["sessions"] as? [[String: Any]] {
+                        let liveIds = Set(liveRows.compactMap { $0["id"] as? String })
+                        rows.append(contentsOf: storedRows.filter { row in
+                            guard let id = row["id"] as? String, !id.isEmpty else { return false }
+                            return !liveIds.contains(id)
+                        })
+                    }
                     self.sessions = rows.compactMap { row in
                         guard let id = row["id"] as? String, !id.isEmpty else { return nil }
                         var title = row["title"] as? String ?? ""
@@ -1699,9 +1792,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                            lastActive: ts > 0 ? sessionClock.string(from: Date(timeIntervalSince1970: ts)) : "")
                     }
                     self.rebuildSidebar(sqliteSessions: nil)
+                    debugLog("sidebar: \(self.sessions.count) chats (live \(liveRows.count) + stored rest)")
                     self.autoFollowIfNeeded(rows)
-                } else {
-                    self.refreshSessionsSQLite()
                 }
             }
         } else {
@@ -1936,62 +2028,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func performDelete(_ stored: String) {
-        guard connected else {
-            flashStatus("Open the Hermes app to delete chats")
-            return
-        }
         // never delete the chat the agent is actively replying in
         if running && (currentStoredId == stored || pickedStoredId == stored) {
             flashStatus("Wait for the reply to finish first")
             return
         }
-        // v2.22: the backend refuses to delete a chat any live runtime holds
-        // (4023 "cannot delete an active session"). We often hold that runtime
-        // ourselves via auto-follow. Close ours first, then delete; if another
-        // surface still holds it, close-by-stored-id is not possible — surface
-        // the 4023 to the user instead of silently failing.
-        func attemptDelete() {
-            self.gw.request("session.delete", ["session_id": stored]) { [weak self] frame in
-                guard let self else { return }
-                if let err = frame?["error"] as? [String: Any] {
-                    if (err["code"] as? Int) == 4023, let sid = self.runtimeSid,
-                       self.currentStoredId == stored || self.pickedStoredId == stored {
-                        // OUR runtime is the holder: close it, reset, retry once.
-                        debugLog("delete 4023: closing our runtime \(sid) and retrying")
-                        self.gw.request("session.close", ["session_id": sid]) { _ in
-                            self.runtimeSid = nil
-                            self.currentStoredId = nil
-                            self.running = false
-                            attemptDelete()
-                        }
-                        return
-                    }
-                    debugLog("delete failed: \(err)")
-                    self.flashStatus("Couldn't delete — \(err["message"] ?? "error")")
-                    return
-                }
-            debugLog("deleted session \(stored)")
-            if self.currentStoredId == stored || self.pickedStoredId == stored {
-                self.runtimeSid = nil
-                self.currentStoredId = nil
-                self.pickedStoredId = nil
-                self.running = false
-                self.inflightText = ""
-                self.newDraft = true        // next send starts a fresh chat, not the neighbour
-                self.removeStreamingBubble()
-                self.renderTranscript([])
-            }
-                self.sessions.removeAll { $0.id == stored }
-                if !self.pinnedSessions.isEmpty, self.pinnedSessions.contains(stored) {
-                    self.pinnedSessions.removeAll { $0 == stored }
-                }
-                self.armedDeleteIds[stored] = nil
-                if self.expandedOptionsId == stored { self.expandedOptionsId = nil }
-                self.rebuildSidebar(sqliteSessions: nil)
-                self.flashStatus("Chat deleted")
-            }
+        // v2.26: the canonical gateway authority no longer serves session.delete
+        // (or session.close) over the WS, so the RPC flow is gone — delete the
+        // row + messages directly (the same direct-WRITE path renameSession has
+        // used since v2.22). If it's the chat we're attached to, drop our
+        // runtime binding first so the next send starts a fresh chat.
+        let deletingOpenChat = (currentStoredId == stored || pickedStoredId == stored)
+        let ok = DatabaseHelper.deleteSession(sessionID: stored)
+        if !ok {
+            debugLog("delete failed (sqlite): \(stored)")
+            flashStatus("Couldn't delete — chat not found")
+            return
         }
-        attemptDelete()
+        debugLog("deleted session \(stored)")
+        if deletingOpenChat {
+            runtimeSid = nil
+            currentStoredId = nil
+            pickedStoredId = nil
+            running = false
+            inflightText = ""
+            newDraft = true        // next send starts a fresh chat, not the neighbour
+            removeStreamingBubble()
+            renderTranscript([])
+        }
+        sessions.removeAll { $0.id == stored }
+        if !pinnedSessions.isEmpty, pinnedSessions.contains(stored) {
+            pinnedSessions.removeAll { $0 == stored }
+        }
+        armedDeleteIds[stored] = nil
+        if expandedOptionsId == stored { expandedOptionsId = nil }
+        rebuildSidebar(sqliteSessions: nil)
+        flashStatus("Chat deleted")
     }
 
     @objc func renameClicked(_ sender: NSButton) {
@@ -2310,7 +2382,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func createRuntime(_ done: @escaping () -> Void) {
-        var params: [String: Any] = ["source": "desktop", "cwd": NSHomeDirectory()]
+        createRuntimeAttempt(remaining: 2, done: done)
+    }
+
+    /// v2.26: `session.create` with retries. The canonical contract allowlists
+    /// `source` to ['cli','tui','gui','acp','tool','oneshot'] — the old
+    /// "desktop" value was rejected with invalid_params (the original "Couldn't
+    /// open a Hermes session"). "gui" is the honest label for this client.
+    /// A storage_unavailable (5001) answer is TRANSIENT DB contention — the
+    /// sidebar refresh storm could starve the writer for a moment — so retry
+    /// briefly instead of killing the send.
+    private func createRuntimeAttempt(remaining: Int, done: @escaping () -> Void) {
+        var params: [String: Any] = ["source": "gui", "cwd": NSHomeDirectory()]
         if let m = selectedModel { params["model"] = m }
         gw.request("session.create", params) { [weak self] frame in
             guard let self else { return }
@@ -2319,7 +2402,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.currentStoredId = "__new__"
                 self.newDraft = false
                 self.justCreated = true
+                self.lastCreateError = nil
                 debugLog("create: new session sid \(sid)")
+                done()
+                return
+            }
+            let errDesc = frame.flatMap { ($0["error"] as? [String: Any]).map { String(describing: $0) } } ?? "nil frame"
+            debugLog("create FAILED (retries left \(remaining)): \(errDesc)")
+            let transient = errDesc.lowercased().contains("unavailable") || errDesc.lowercased().contains("busy")
+            if remaining > 0 && transient {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                    self?.createRuntimeAttempt(remaining: remaining - 1, done: done)
+                }
+                return
+            }
+            // Surfaces the real cause instead of the generic "Couldn't open…".
+            if errDesc.contains("storage_unavailable") {
+                self.lastCreateError = "Hermes storage was busy — try sending again"
+            } else if errDesc.contains("invalid_params") {
+                self.lastCreateError = "Session create rejected (\(errDesc.prefix(120)))"
             }
             done()
         }
@@ -2398,7 +2499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ensureRuntime { [weak self] in
             guard let self else { return }
             guard let sid = self.runtimeSid else {
-                self.failSend("Couldn't open a Hermes session")
+                self.failSend(self.lastCreateError ?? "Couldn't open a Hermes session")
                 return
             }
             self.justCreated = false

@@ -1064,9 +1064,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var approvalCard: NSView? = nil
     var approvalButtons: [NSButton] = []
     var pendingApproval: [String: Any]? = nil
+    // v2.27: clarify (agent questions) card
+    var clarifyCard: NSView? = nil
+    var clarifyButtons: [NSButton] = []
+    var pendingClarify: [String: Any]? = nil
+    var clarifyTextField: NSTextField? = nil
     var lastStreamRender = Date.distantPast
     var streamPaintTimer: Timer? = nil   // v2.25: steady-cadence streaming repaint
     var streamDirty = false
+    var lastRenderedStoredId: String? = nil   // v2.29: chat switch renders in parallel with the attach RPC
+    var fullTranscript: [(role: String, text: String)] = []   // v2.29: windowed transcript render
+    var transcriptLimit = 40          // v2.29: bubbles built per render (was 150 — the chat-switch hitch)
+    var lastStreamFollow = Date.distantPast   // v2.29: throttle follow-scroll during streaming paints
+    var lastSidebarSignature: String? = nil   // v2.29: skip no-op sidebar rebuilds
     var statusFlashText: String? = nil
     var statusFlashUntil = Date.distantPast
 
@@ -1814,6 +1824,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         // v2.21: pinned chats sort to the top.
         let pins = pinnedSessions
         sessions = sessions.filter { pins.contains($0.id) } + sessions.filter { !pins.contains($0.id) }
+        // v2.29: DIFF-SKIP. The 4s poll + sessions.changed bursts rebuild all
+        // rows every few seconds even when the list is byte-identical — constant
+        // view churn for nothing. If the signature matches, the on-screen sidebar
+        // is already correct (hover/expanded state included); do nothing.
+        let sig = sessions.map { "\($0.id)|\($0.title)|\($0.lastActive)" }.joined(separator: ";")
+            + "|pins=" + pins.joined(separator: ",")
+            + "|sel=\(pickedStoredId ?? "")/\(currentStoredId ?? "")"
+            + "|armed=" + armedDeleteIds.keys.sorted().joined(separator: ",")
+            + "|expand=\(expandedOptionsId ?? "")"
+        if sig == lastSidebarSignature { return }
+        lastSidebarSignature = sig
         for v in sessionList.arrangedSubviews { sessionList.removeArrangedSubview(v); v.removeFromSuperview() }
         if sessions.isEmpty {
             let none = NSTextField(labelWithString: "No sessions yet")
@@ -1950,8 +1971,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         waitingForApproval = false
         inflightText = ""
         pendingApproval = nil
+        pendingClarify = nil   // v2.27: the question belonged to the old session
+        removeClarifyCard()
         removeStreamingBubble()
         if gw.connected {
+            // v2.29: render from the DB RIGHT AWAY — the transcript used to wait
+            // for the session.resume RPC round trip before the first bubble was
+            // even read, which read as "takes forever to switch chats". The attach
+            // runs in parallel and skips its own re-render when this chat is
+            // already on screen (lastRenderedStoredId guard in resumeStored).
+            rerenderTranscript()
             resumeStored(sender.info.id)
         } else {
             rerenderTranscript()
@@ -1970,6 +1999,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         waitingForApproval = false
         inflightText = ""
         pendingApproval = nil
+        pendingClarify = nil   // v2.27
+        removeClarifyCard()
         removeStreamingBubble()
         renderTranscript([])
         window?.makeFirstResponder(inputText)
@@ -2143,8 +2174,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         waitingForInput = false
         waitingForApproval = false
         pendingApproval = nil
+        pendingClarify = nil   // v2.27
         executionGeneration = nil
         removeApprovalCard()
+        removeClarifyCard()
         lastToolName = nil
         inflightText = ""
         removeStreamingBubble()
@@ -2253,6 +2286,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             waitingForApproval = false
             removeApprovalCard()
             updateStatusRow()
+        // v2.27: the agent asked the user a question (clarify tool) — show it as an
+        // answerable card in the notch instead of looking stuck thinking, and tear the
+        // card down when the prompt settles (answered, skipped, timed out or cancelled).
+        case "clarify.request":
+            guard isMine else { return }
+            debugLog("clarify.request: \(String(describing: payload["question"] ?? "?").prefix(80))")
+            presentClarify(payload, sessionID: sid)
+            updateStatusRow()
+        case "clarify.settled":
+            let settledID = jsonString(payload["prompt_id"]) ?? jsonString(payload["request_id"])
+            let openID = jsonString(pendingClarify?["prompt_id"])
+            guard openID == nil || settledID == openID else { return }
+            pendingClarify = nil
+            waitingForInput = false
+            removeClarifyCard()
+            updateStatusRow()
         default:
             guard isMine else { return }
             if type.hasSuffix(".request") {
@@ -2357,13 +2406,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let prompts = res["prompts"] as? [[String: Any]],
                    let ap = prompts.first(where: { ($0["kind"] as? String) == "approval" }) {
                     self.presentApproval(ap, sessionID: sid)
+                } else if let prompts = res["prompts"] as? [[String: Any]],
+                          let cp = prompts.first(where: { ($0["kind"] as? String) == "clarify" }) {
+                    // v2.27: an unanswered question survived the reconnect — bring it back
+                    self.presentClarify(cp, sessionID: sid)
                 } else if let ap = res["pending_approval"] as? [String: Any] {
                     self.presentApproval(ap, sessionID: sid)
                 } else {
                     self.removeApprovalCard()
                 }
                 debugLog("resume: \(stored) → sid \(sid), status \(st), running \(self.running)")
-                self.rerenderTranscript()
+                // v2.29: sessionPicked already rendered this chat from the DB in
+                // parallel — re-rendering here would wipe and rebuild up to N
+                // bubbles for nothing (and visually restart the scroll).
+                if self.lastRenderedStoredId != self.currentStoredId {
+                    self.rerenderTranscript()
+                }
                 self.updateStatusRow()
                 self.updateSendButton()
                 onDone?()
@@ -2599,6 +2657,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func rerenderTranscriptNow() {
         refreshingTranscript = true
+        transcriptLimit = 40   // v2.29: each fresh DB reload starts at the windowed size
         removeStreamingBubble()
         let stored = currentStoredId
         if let stored = stored, stored != "__new__" {
@@ -2661,7 +2720,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var pendingFinalText: String? = nil   // v2.18: final answer sealed at complete, kept until the DB shows it
 
     func renderTranscript(_ msgs: [(role: String, text: String)]) {
+        fullTranscript = msgs
         userScrolledUp = false   // fresh render: resume auto scroll-to-bottom
+        lastRenderedStoredId = currentStoredId   // v2.29: marks this chat as on screen
         for v in stack.arrangedSubviews { stack.removeArrangedSubview(v); v.removeFromSuperview() }
         emptyPlaceholder = nil
         // The typing bubble lives in the stack — the wipe above removed it.
@@ -2674,7 +2735,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showEmptyPlaceholder()
         } else {
             withTranscriptBuild {   // v2.20: one layout+scroll for the whole batch, not per bubble
-                for m in msgs.suffix(150) {
+                // v2.29: WINDOWED render. Building 150 bubbles (each = markdown
+                // parse + NSTextView with two layout passes + autolayout) was the
+                // chat-switch freeze. Render the last `transcriptLimit` rows and
+                // offer the rest behind a "Show earlier" pill.
+                let shown = msgs.suffix(transcriptLimit)
+                let hidden = msgs.count - shown.count
+                if hidden > 0 { addShowEarlierRow(hidden) }
+                for m in shown {
                     addBubble(m.text, role: m.role)
                 }
             }
@@ -2702,6 +2770,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         scrollToDate()
     }
 
+    /// v2.29: "Show earlier messages" pill at the top of a windowed transcript.
+    @objc func showEarlierClicked() {
+        guard !running else { return }   // never re-render under a live stream (wipe would strand streamingWrap)
+        transcriptLimit += 60
+        renderTranscript(fullTranscript)   // re-renders with the wider window (scrolls to bottom)
+    }
+
+    private func addShowEarlierRow(_ hidden: Int) {
+        let btn = NSButton(title: "↑ Show \(min(hidden, 60)) earlier messages", target: self,
+                           action: #selector(showEarlierClicked))
+        btn.isBordered = false
+        btn.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        btn.contentTintColor = blue
+        btn.wantsLayer = true
+        btn.layer!.cornerRadius = 9
+        btn.layer!.cornerCurve = .continuous
+        btn.layer!.backgroundColor = NSColor(white: 0.94, alpha: 1).cgColor
+        btn.layer!.masksToBounds = true
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(btn)
+        btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        btn.heightAnchor.constraint(equalToConstant: 20).isActive = true
+    }
+
     // MARK: Bubbles
 
     func renderMessage(_ raw: String, font: NSFont, color: NSColor) -> NSAttributedString {
@@ -2715,6 +2807,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     /// The pre-v2.25 body of renderMessage: math substitutions + inline-only
     /// markdown + mono styling for inline code spans.
+    static let superMap: [Character: String] = [
+        "0": "⁰", "1": "¹", "2": "²", "3": "³", "4": "⁴", "5": "⁵", "6": "⁶",
+        "7": "⁷", "8": "⁸", "9": "⁹", "+": "⁺", "-": "⁻", "=": "⁼", "(": "⁽", ")": "⁾",
+        "i": "ⁱ", "n": "ⁿ", "a": "ᵃ", "b": "ᵇ", "c": "ᶜ", "d": "ᵈ", "e": "ᵉ", "f": "ᶠ",
+        "g": "ᵍ", "h": "ʰ", "j": "ʲ", "k": "ᵏ", "l": "ˡ", "m": "ᵐ", "o": "ᵒ", "p": "ᵖ",
+        "r": "ʳ", "s": "ˢ", "t": "ᵗ", "u": "ᵘ", "v": "ᵛ", "w": "ʷ", "x": "ˣ", "y": "ʸ", "z": "ᶻ",
+    ]
+    static let subMap: [Character: String] = [
+        "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄", "5": "₅", "6": "₆",
+        "7": "₇", "8": "₈", "9": "₉", "+": "₊", "-": "₋", "=": "₌", "(": "₍", ")": "₎",
+        "a": "ₐ", "e": "ₑ", "h": "ₕ", "i": "ᵢ", "j": "ⱼ", "k": "ₖ", "l": "ₗ", "m": "ₘ",
+        "n": "ₙ", "o": "ₒ", "p": "ₚ", "r": "ᵣ", "s": "ₛ", "t": "ₜ", "u": "ᵤ", "v": "ᵥ", "x": "ₓ",
+    ]
+
+    func applySuperSubScripts(_ s: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: "\\^\\{([^}]+)\\}|_\\{([^}]+)\\}")
+        else { return s }
+        let ns = s as NSString
+        let ms = NSMutableString(string: s)
+        for m in re.matches(in: s, options: [],
+                            range: NSRange(location: 0, length: ns.length)).reversed() {
+            var map = Self.superMap
+            var inner = ""
+            if m.range(at: 1).location != NSNotFound {
+                inner = ns.substring(with: m.range(at: 1))
+            } else {
+                inner = ns.substring(with: m.range(at: 2))
+                map = Self.subMap
+            }
+            var out = ""
+            for ch in inner { out += map[ch] ?? String(ch) }
+            ms.replaceCharacters(in: m.range, with: out)
+        }
+        return ms as String
+    }
+
     func renderInlineMessage(_ raw: String, font: NSFont, color: NSColor) -> NSAttributedString {
         var s = raw
         let math: [(String, String)] = [
@@ -2727,8 +2855,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             ("_{2}", "₂"), ("_{3}", "₃"),
         ]
         for (tex, uni) in math { s = s.replacingOccurrences(of: tex, with: uni) }
+        // v2.28: generic ^{...}/_{...} → Unicode super/subscripts where glyphs
+        // exist; unmappable chars fall back to themselves (braces always go).
+        s = applySuperSubScripts(s)
         s = s.replacingOccurrences(of: "\\{", with: "{").replacingOccurrences(of: "\\}", with: "}")
         s = s.replacingOccurrences(of: "$", with: "")
+        // v2.28: task-list checkboxes render as real glyphs.
+        s = s.replacingOccurrences(of: "- [x] ", with: "☑ ")
+            .replacingOccurrences(of: "- [X] ", with: "☑ ")
+            .replacingOccurrences(of: "- [ ] ", with: "☐ ")
         do {
             let md = try NSAttributedString(markdown: s,
                                             options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace),
@@ -2795,6 +2930,331 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         return out
+    }
+
+    // MARK: v2.27 — message segments (prose views + bordered code boxes)
+
+    enum MessageSegment {
+        case prose(String)
+        case code(String)
+        case table([[String]])
+        case callout(String)
+    }
+
+    /// A standalone line that is really a filesystem path (`~/…`, `/abs/…`).
+    /// Not URLs (`://`), not relative prose — at least one separator after the prefix.
+    func isPathLine(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.count >= 5, !t.contains("://"), !t.contains("http") else { return false }
+        let slashes = t.filter { $0 == "/" }.count
+        if t.hasPrefix("/") { return slashes >= 2 && !t.hasPrefix("//") }
+        if t.hasPrefix("~/") || t.hasPrefix("$HOME/") { return slashes >= 2 }
+        return false
+    }
+
+    /// A standalone line that is a bare math expression/equation, not prose:
+    /// needs an operator (or a LaTeX backslash) AND a digit (or LaTeX), and no
+    /// ordinary English word of 4+ letters (math words allow-listed).
+    func isMathLine(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard !t.isEmpty, t.count >= 3 else { return false }
+        let s = t.trimmingCharacters(in: CharacterSet(charactersIn: "$ \t"))
+        let ops = "+×÷=^*√∫∑≤≥≠±"
+        guard s.contains(where: { ops.contains($0) }) || s.contains("\\") else { return false }
+        guard s.contains(where: { $0.isNumber }) || s.contains("\\") else { return false }
+        let mathWords: Set<String> = [
+            "sqrt", "frac", "times", "plus", "minus", "div", "sum", "prod", "log", "ln",
+            "sin", "cos", "tan", "abs", "mod", "pi", "int", "left", "right", "cdot",
+            "neq", "leq", "geq", "approx", "rightarrow", "to", "infty", "alpha", "beta",
+            "theta", "delta", "gamma", "pm", "text", "bar", "vec", "hat", "max", "min",
+        ]
+        for w in s.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
+            let lw = String(w).lowercased()
+                .trimmingCharacters(in: CharacterSet(charactersIn: "(){}[]|,.:;=+-*/^_\\$"))
+            // LaTeX args come inside braces/parens — judge the command head only
+            // (\frac{1}{2} → frac, \sqrt(x) → sqrt).
+            let head = String(lw.split(whereSeparator: { "{([-|_".contains($0) }).first ?? "")
+            if head.count >= 4 && !mathWords.contains(head) && head.rangeOfCharacter(from: .letters) != nil {
+                return false
+            }
+        }
+        return true
+    }
+
+    func isCodeishLine(_ line: String) -> Bool { isPathLine(line) || isMathLine(line) }
+
+    /// A line like "**5. Path line:** `~/…`" or "Math: $6 \\times 7 = 42$" —
+    /// markdown bold markers may straddle the colon. Splits into the label
+    /// (kept as prose) and the value (given the code-box treatment) when the
+    /// value itself is a path/math expression. `$…$ … $…$` segments in the
+    /// value split into one box line each; every part must be codeish.
+    func labeledCodeishSplit(_ line: String) -> (String, String)? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard let idx = t.lastIndex(of: ":"), idx > t.startIndex else { return nil }
+        let label = String(t[t.startIndex..<idx])
+        var value = String(t[t.index(after: idx)...]).trimmingCharacters(in: .whitespaces)
+        guard label.count <= 60, label.rangeOfCharacter(from: .letters) != nil else { return nil }
+        // "**Label:** value" — the closing ** sits after the colon; drop it
+        while value.hasPrefix("*") || value.hasPrefix("_") { value.removeFirst() }
+        value = value.trimmingCharacters(in: .whitespaces)
+        // unwrap one pair of `…` or $…$
+        for pair in [("`", "`"), ("$", "$")] {
+            if value.hasPrefix(pair.0), value.hasSuffix(pair.1), value.count >= 3 {
+                value = String(value.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+                break
+            }
+        }
+        // $e^{i\pi} + 1 = 0$, and $6 \times 7 = 42$ → one line per $…$ segment;
+        // plain connector words ("and") between segments are dropped
+        if value.contains("$") {
+            let parts = value.components(separatedBy: "$")
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            guard !parts.isEmpty else { return nil }
+            var kept: [String] = []
+            for p in parts {
+                if isCodeishLine(p) { kept.append(p); continue }
+                let conn = p.trimmingCharacters(
+                    in: CharacterSet(charactersIn: ",.;:·— \t")).lowercased()
+                if conn.isEmpty || conn == "and" || conn == "or" { continue }
+                return nil   // real prose in the value — it's not a math line
+            }
+            guard !kept.isEmpty else { return nil }
+            return (label + ":", kept.joined(separator: "\n"))
+        }
+        guard isCodeishLine(value) else { return nil }
+        return (label + ":", value)
+    }
+
+    func isTableLine(_ line: String) -> Bool {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        return t.hasPrefix("|") && t.count >= 2
+    }
+
+    func tableCells(_ line: String) -> [String] {
+        var s = line.trimmingCharacters(in: .whitespaces)
+        if s.hasPrefix("|") { s.removeFirst() }
+        if s.hasSuffix("|") { s.removeLast() }
+        return s.components(separatedBy: "|").map {
+            $0.trimmingCharacters(in: .whitespaces)
+        }
+    }
+
+    func isTableSeparatorRow(_ cells: [String]) -> Bool {
+        !cells.isEmpty && cells.allSatisfy { cell in
+            !cell.isEmpty && cell.range(of: "^:?-+:?$", options: .regularExpression) != nil
+        }
+    }
+
+    /// Markdown table rows → aligned monospace plain text (mono font makes the
+    /// space padding exact); the separator row is dropped.
+    func tablePlainText(_ rows: [[String]]) -> String {
+        let data = rows.filter { !isTableSeparatorRow($0) }
+        guard !data.isEmpty else { return "" }
+        let cols = data.map { $0.count }.max() ?? 0
+        let padded: [[String]] = data.map { row in
+            var r = row
+            while r.count < cols { r.append("") }
+            return r
+        }
+        var widths = Array(repeating: 0, count: cols)
+        for r in padded {
+            for i in 0..<cols { widths[i] = max(widths[i], r[i].count) }
+        }
+        return padded.map { r in
+            "  " + (0..<cols).map { i in
+                r[i] + String(repeating: " ", count: max(0, widths[i] - r[i].count))
+            }.joined(separator: "   ") + " "
+        }.joined(separator: "\n")
+    }
+
+    /// Split a raw message into prose and code segments: fenced blocks stay code
+    /// (the v2.25 rules), standalone path/math lines become code segments too,
+    /// markdown tables and "> " callout blocks get their own segments (v2.28).
+    /// Adjacent code segments merge so consecutive paths share one box.
+    func messageSegments(_ raw: String) -> [MessageSegment] {
+        var segs: [MessageSegment] = []
+        var prose: [String] = []
+        var code: [String]? = nil
+        var fence = ""
+        var tableRows: [[String]] = []
+        var calloutLines: [String] = []
+        func flushProse() {
+            let j = prose.joined(separator: "\n")
+            if !j.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { segs.append(.prose(j)) }
+            prose = []
+        }
+        func flushTable() {
+            if !tableRows.isEmpty { segs.append(.table(tableRows)) }
+            tableRows = []
+        }
+        func flushCallout() {
+            if !calloutLines.isEmpty { segs.append(.callout(calloutLines.joined(separator: "\n"))) }
+            calloutLines = []
+        }
+        func pushCode(_ text: String) {
+            flushTable()
+            flushCallout()
+            if case .code(let prev)? = segs.last {
+                segs[segs.count - 1] = .code(prev + "\n" + text)
+            } else {
+                segs.append(.code(text))
+            }
+        }
+        for line in raw.components(separatedBy: "\n") {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            if code == nil, t.hasPrefix("```") || t.hasPrefix("~~~") {
+                flushProse(); flushTable(); flushCallout()
+                code = []
+                fence = String(t.prefix(3))
+            } else if code != nil, t.hasPrefix(fence) {
+                pushCode(code!.joined(separator: "\n"))
+                code = nil
+            } else if code != nil {
+                code!.append(line)
+            } else if !t.isEmpty, t.hasPrefix(">") {
+                flushProse(); flushTable()
+                var body = t
+                body.removeFirst()
+                if body.hasPrefix(" ") { body.removeFirst() }
+                calloutLines.append(body)
+            } else if !t.isEmpty, isTableLine(t) {
+                flushProse(); flushCallout()
+                tableRows.append(tableCells(t))
+            } else if !t.isEmpty, let split = labeledCodeishSplit(t) {
+                // "**Label:** path/math" — label as prose, value as a code box
+                flushProse(); flushTable(); flushCallout()
+                prose.append(split.0)
+                flushProse()
+                pushCode(split.1)
+            } else if !t.isEmpty, isCodeishLine(t) {
+                flushProse(); flushTable(); flushCallout()
+                pushCode(t)
+            } else {
+                flushTable(); flushCallout()
+                prose.append(line)
+            }
+        }
+        if let c = code {
+            pushCode(c.joined(separator: "\n"))   // unterminated fence mid-stream
+        } else {
+            flushProse(); flushTable(); flushCallout()
+        }
+        return segs
+    }
+
+    /// One message as views: a single SelectableTextView when there is no code
+    /// segment (the common case — identical to the pre-v2.27 bubble), else a
+    /// vertical stack of prose text views and bordered code boxes.
+    /// A stack plays the SelectableTextView's role in the bubble layout, so it gets
+    /// the same low compression/hugging priorities (the v2.2 window-growth lesson).
+    func messageTextView(_ raw: String, font: NSFont, color: NSColor) -> NSView {
+        let segs = messageSegments(raw)
+        let hasBlocks = segs.contains { if case .prose = $0 { return false }; return true }
+        guard hasBlocks else {
+            return SelectableTextView(attributed: renderMessage(raw, font: font, color: color))
+        }
+        let stack = NSStackView(views: [])
+        stack.orientation = .vertical
+        stack.spacing = 6
+        stack.alignment = .leading
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.setContentCompressionResistancePriority(.init(250), for: .horizontal)
+        stack.setContentHuggingPriority(.init(250), for: .horizontal)
+        for seg in segs {
+            switch seg {
+            case .prose(let text):
+                // v2.27 crash lesson: never activate a constraint while the view
+                // is outside the hierarchy — the stack (alignment .leading) pins
+                // the view; no explicit leading constraint needed.
+                let v = SelectableTextView(attributed: renderInlineMessage(text, font: font, color: color))
+                v.translatesAutoresizingMaskIntoConstraints = false
+                stack.addArrangedSubview(v)
+            case .code(let text):
+                stack.addArrangedSubview(codeBoxView(text, color: color))
+            case .table(let rows):
+                let txt = tablePlainText(rows)
+                if !txt.isEmpty {
+                    stack.addArrangedSubview(blockBox(
+                        attributed: codeBlockAttributedString(txt, color: color),
+                        bg: NSColor(srgbRed: 0.925, green: 0.935, blue: 0.972, alpha: 1),
+                        border: blue.withAlphaComponent(0.45)))
+                }
+            case .callout(let body):
+                stack.addArrangedSubview(calloutView(body, font: font, color: color))
+            }
+        }
+        return stack
+    }
+
+    /// One bordered block (code / table / callout): soft fill, 1.25pt border,
+    /// a SelectableTextView inside (so block text is selectable + copyable).
+    func blockBox(attributed: NSAttributedString, bg: NSColor, border: NSColor) -> NSView {
+        let box = NSView()
+        box.wantsLayer = true
+        box.translatesAutoresizingMaskIntoConstraints = false
+        let l = box.layer!
+        l.backgroundColor = bg.cgColor
+        l.cornerRadius = 8
+        l.cornerCurve = .continuous
+        l.borderWidth = 1.25
+        l.borderColor = border.cgColor
+        let tv = SelectableTextView(attributed: attributed)
+        tv.translatesAutoresizingMaskIntoConstraints = false
+        box.addSubview(tv)
+        NSLayoutConstraint.activate([
+            tv.topAnchor.constraint(equalTo: box.topAnchor, constant: 5),
+            tv.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 8),
+            box.trailingAnchor.constraint(equalTo: tv.trailingAnchor, constant: 8),
+            box.bottomAnchor.constraint(equalTo: tv.bottomAnchor, constant: 5),
+        ])
+        return box
+    }
+
+    /// One code box: monospace, soft blue-gray fill, a real 1.25pt blue border
+    /// (the "outline it more" ask — attributed strings cannot draw borders).
+    func codeBoxView(_ text: String, color: NSColor) -> NSView {
+        return blockBox(
+            attributed: codeBlockAttributedString(text, color: color),
+            bg: NSColor(srgbRed: 0.925, green: 0.935, blue: 0.972, alpha: 1),
+            border: blue.withAlphaComponent(0.45))
+    }
+
+    /// A markdown callout block: `> [!TIP]`-style label line (icon + name, bold)
+    /// over the body; light blue fill so it reads apart from code boxes.
+    func calloutView(_ body: String, font: NSFont, color: NSColor) -> NSView {
+        let icons = ["TIP": "💡", "NOTE": "📝", "IMPORTANT": "❗️",
+                     "WARNING": "⚠️", "CAUTION": "⚠️"]
+        var label = "ℹ️ NOTE"
+        var rest = body
+        if let re = try? NSRegularExpression(pattern: "^\\s*\\[!([A-Za-z]+)\\][ \\t]*") {
+            let ns = body as NSString
+            if let m = re.firstMatch(in: body, options: [],
+                                     range: NSRange(location: 0, length: ns.length)) {
+                let name = ns.substring(with: m.range(at: 1)).uppercased()
+                if let icon = icons[name] { label = icon + " " + name }
+                rest = ns.substring(from: m.range.upperBound)
+            }
+        }
+        let out = NSMutableAttributedString()
+        out.append(NSAttributedString(string: label + "\n", attributes: [
+            .font: NSFont.boldSystemFont(ofSize: font.pointSize),
+            .foregroundColor: color]))
+        out.append(renderInlineMessage(rest, font: font, color: color))
+        return blockBox(attributed: out,
+                        bg: NSColor(srgbRed: 0.90, green: 0.94, blue: 1.0, alpha: 1),
+                        border: blue.withAlphaComponent(0.5))
+    }
+
+    func codeBlockAttributedString(_ code: String, color: NSColor) -> NSAttributedString {
+        let mono = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .regular)
+        let ps = NSMutableParagraphStyle()
+        ps.lineSpacing = 1
+        return NSAttributedString(string: code, attributes: [
+            .font: mono,
+            .paragraphStyle: ps,
+            .foregroundColor: color,
+        ])
     }
 
     /// One fenced code block, styled for easy reading + copying: monospace,
@@ -2885,8 +3345,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         var tf: NSView?
         if hasText {
-            let t: NSView
-            t = SelectableTextView(attributed: renderMessage(displayText, font: baseFont, color: textColor))
+            // v2.27: prose + code are separate views so code boxes get a real border,
+            // and standalone math/path lines render as code boxes too.
+            let t: NSView = messageTextView(displayText, font: baseFont, color: textColor)
             t.translatesAutoresizingMaskIntoConstraints = false
             bubble.addSubview(t)
             NSLayoutConstraint.activate([
@@ -3045,7 +3506,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func paintStreamingBubble() {
         let txt = inflightText.isEmpty ? "…" : inflightText
         streamingField?.updateText(renderMessage(txt, font: NSFont.systemFont(ofSize: 12.5), color: ink))
-        scrollToDate()
+        // v2.29: follow-scroll at ≤~8Hz instead of every paint tick. scrollToDate
+        // forces a FULL-tree layoutSubtreeIfNeeded (window + every bubble), and
+        // running that 30×/sec while an answer streamed was the main "thinking
+        // jank". The bubble still repaints at full cadence; only the scroll
+        // follow is throttled (interim seals and the final rerender both scroll).
+        let now = Date()
+        if now.timeIntervalSince(lastStreamFollow) >= 0.12 {
+            lastStreamFollow = now
+            scrollToDate()
+        }
     }
 
     func startStreamPaintTimer() {
@@ -3445,6 +3915,275 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         ensureTypingBubbleAtBottom()   // v2.16: dots stay below the card too
         scrollToDate()
         debugLog("approval card shown: prompt=\(p["prompt_id"] ?? "?") gen=\(p["execution_generation"] ?? "?")")
+    }
+
+    // MARK: Clarify card (v2.27) — answer the agent's questions from the notch
+
+    /// Wire contract (probed E2E against the live gateway): the gateway pushes a
+    /// `clarify.request` event {payload: {kind:"clarify", prompt_id,
+    /// execution_generation, question, choices?, multi_select?, timeout_s}};
+    /// the answer is the canonical `clarify.respond` RPC with EXACTLY
+    /// {session_id, execution_generation, prompt_id, answer} (answer "" = skip);
+    /// `clarify.settled` withdraws the prompt (answered / timed out / cancelled).
+    func removeClarifyCard() {
+        if let c = clarifyCard {
+            stack.removeArrangedSubview(c)
+            animateRowOut(c)   // fade out like the approval card
+        }
+        clarifyCard = nil
+        clarifyButtons = []
+        clarifyTextField = nil
+    }
+
+    func presentClarify(_ raw: [String: Any], sessionID: String) {
+        var p = raw
+        if jsonString(p["prompt_id"]) == nil, let rid = jsonString(p["request_id"]) {
+            p["prompt_id"] = rid
+        }
+        if jsonInt(p["execution_generation"]) == nil, let g = executionGeneration {
+            p["execution_generation"] = g
+        }
+        if jsonString(p["session_id"]) == nil, !sessionID.isEmpty {
+            p["session_id"] = sessionID
+        } else if jsonString(p["session_id"]) == nil, let sid = runtimeSid {
+            p["session_id"] = sid
+        }
+        if let g = jsonInt(p["execution_generation"]) { executionGeneration = g }
+        waitingForInput = true
+        pendingClarify = p
+        showClarifyCard(p)
+    }
+
+    /// `(Recommended)` is presentation only — the backend strips it from the answer;
+    /// show the clean label and send the RAW choice back.
+    static let clarifyRecommendedSuffix = " (Recommended)"
+
+    func showClarifyCard(_ p: [String: Any], otherMode: Bool = false) {
+        pendingClarify = p
+        removeClarifyCard()
+        clearPlaceholderIfPresent()
+
+        let card = NSView()
+        card.wantsLayer = true
+        card.translatesAutoresizingMaskIntoConstraints = false
+        let cl = card.layer!
+        cl.backgroundColor = NSColor.white.cgColor
+        cl.cornerRadius = 12
+        cl.cornerCurve = .continuous
+        cl.borderWidth = 1.25
+        cl.borderColor = blue.withAlphaComponent(0.55).cgColor
+
+        let title = NSTextField(labelWithString: "❓ Hermes needs an answer")
+        title.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        title.textColor = ink
+        title.translatesAutoresizingMaskIntoConstraints = false
+
+        var inner: [NSView] = [title]
+
+        if let q = p["question"] as? String, !q.isEmpty {
+            let ql = NSTextField(wrappingLabelWithString: q)
+            ql.font = NSFont.systemFont(ofSize: 11.5)
+            ql.textColor = ink
+            ql.translatesAutoresizingMaskIntoConstraints = false
+            inner.append(ql)
+        }
+
+        let rawChoices = (p["choices"] as? [String]) ?? []
+        let multi = (p["multi_select"] as? Bool) ?? false
+        var btns: [NSButton] = []
+
+        if !rawChoices.isEmpty {
+            let clean = rawChoices.map { c in
+                c.lowercased().hasSuffix(Self.clarifyRecommendedSuffix.lowercased())
+                    ? String(c.dropLast(Self.clarifyRecommendedSuffix.count)) : c
+            }
+            if otherMode {
+                btns.append(contentsOf: clarifyTextRow(&inner))
+            } else if multi {
+                // checkboxes: identifier "chk:<raw>" so the answer can carry the raw labels
+                for (i, c) in clean.enumerated() {
+                    let cb = NSButton(title: c, target: self, action: #selector(clarifyClicked(_:)))
+                    cb.setButtonType(.switch)
+                    cb.font = NSFont.systemFont(ofSize: 11.5)
+                    cb.contentTintColor = ink
+                    cb.identifier = NSUserInterfaceItemIdentifier("chk:" + rawChoices[i])
+                    cb.translatesAutoresizingMaskIntoConstraints = false
+                    btns.append(cb)
+                }
+                let send = clarifyPillButton("Answer", identifier: "multi-answer", primary: true)
+                btns.append(send)
+            } else {
+                for (i, c) in clean.enumerated() {
+                    btns.append(clarifyPillButton(c, identifier: rawChoices[i], primary: i == 0))
+                }
+                btns.append(clarifyPillButton("✏️ Other…", identifier: "other", primary: false))
+            }
+        } else {
+            btns.append(contentsOf: clarifyTextRow(&inner))
+        }
+        btns.append(clarifyPillButton("Skip", identifier: "skip", primary: false))
+
+        var btnRow: [NSView] = []
+        for b in btns { b.translatesAutoresizingMaskIntoConstraints = false; btnRow.append(b) }
+        let row = NSStackView(views: btnRow)
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.alignment = .centerY
+        row.translatesAutoresizingMaskIntoConstraints = false
+        inner.append(row)
+        clarifyButtons = btns
+
+        let col = NSStackView(views: inner)
+        col.orientation = .vertical
+        col.spacing = 8
+        col.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(col)
+        NSLayoutConstraint.activate([
+            col.topAnchor.constraint(equalTo: card.topAnchor, constant: 10),
+            col.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            col.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            col.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -10),
+        ])
+
+        stack.addArrangedSubview(card)
+        card.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        clarifyCard = card
+        animateRowIn(card, duration: 0.24)
+        ensureTypingBubbleAtBottom()
+        scrollToDate()
+        debugLog("clarify card shown: prompt=\(p["prompt_id"] ?? "?") gen=\(p["execution_generation"] ?? "?") multi=\(multi) choices=\(rawChoices.count) other=\(otherMode)")
+    }
+
+    /// The "Other…"/open-ended input: a small text field + a Send button.
+    /// Returns the button(s) to add to the answer row; the field goes into `inner`.
+    func clarifyTextRow(_ inner: inout [NSView]) -> [NSButton] {
+        let field = NSTextField()
+        field.font = NSFont.systemFont(ofSize: 11.5)
+        field.placeholderString = "Type your answer…"
+        field.target = self
+        field.action = #selector(clarifyClicked(_:))
+        field.identifier = NSUserInterfaceItemIdentifier("text-answer")
+        field.translatesAutoresizingMaskIntoConstraints = false
+        field.setContentHuggingPriority(.init(250), for: .horizontal)
+        field.widthAnchor.constraint(equalToConstant: 200).isActive = true
+        inner.append(field)
+        clarifyTextField = field
+        return [clarifyPillButton("Send", identifier: "text-answer", primary: true)]
+    }
+
+    func clarifyPillButton(_ title: String, identifier: String, primary: Bool) -> NSButton {
+        let font = NSFont.systemFont(ofSize: 12, weight: primary ? .semibold : .medium)
+        let b = NSButton(title: title, target: self, action: #selector(clarifyClicked(_:)))
+        let cell = PadCell(textCell: title)
+        cell.font = font
+        b.cell = cell
+        b.setButtonType(.momentaryPushIn)
+        b.isBordered = false
+        b.font = font
+        b.title = title
+        b.target = self
+        b.action = #selector(clarifyClicked(_:))
+        b.contentTintColor = primary ? .white : ink
+        b.wantsLayer = true
+        b.layer!.backgroundColor = (primary ? blue : fieldBg).cgColor
+        b.layer!.cornerRadius = 8
+        b.layer!.cornerCurve = .continuous
+        if !primary {
+            b.layer!.borderWidth = 1
+            b.layer!.borderColor = hairline.cgColor
+        }
+        b.identifier = NSUserInterfaceItemIdentifier(identifier)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        let titleWidth = (title as NSString).size(withAttributes: [.font: font]).width
+        b.widthAnchor.constraint(equalToConstant: max(64, ceil(titleWidth) + 28)).isActive = true
+        b.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        return b
+    }
+
+    @objc func clarifyClicked(_ sender: Any?) {
+        guard let p = pendingClarify, let pid = jsonString(p["prompt_id"]) else { return }
+        let btn = sender as? NSButton
+        let field = sender as? NSTextField
+        // Enter in the "Other" text field fires its action with the FIELD as sender —
+        // treat that as "send the text"; toggling a checkbox only flips its state.
+        var ident = btn?.identifier?.rawValue ?? ""
+        if field != nil { ident = "text-answer" }
+        if ident.hasPrefix("chk:") { return }   // a checkbox toggle, not an answer
+        switch ident {
+        case "skip":
+            sendClarifyAnswer("", pid: pid, p: p)
+        case "other":
+            showClarifyCard(p, otherMode: true)
+        case "multi-answer":
+            let sel = clarifyButtons
+                .filter { $0.identifier?.rawValue.hasPrefix("chk:") ?? false && $0.state == .on }
+                .compactMap { String($0.identifier!.rawValue.dropFirst(4)) }
+            guard !sel.isEmpty else { return }
+            if let data = try? JSONSerialization.data(withJSONObject: sel),
+               let json = String(data: data, encoding: .utf8) {
+                // multi-select answers travel as a JSON array string (the tool's
+                // _clean_answer parses it back into a list)
+                sendClarifyAnswer(json, pid: pid, p: p)
+            } else {
+                sendClarifyAnswer(sel.joined(separator: ", "), pid: pid, p: p)
+            }
+        case "text-answer":
+            let txt = clarifyTextField?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard !txt.isEmpty else { return }
+            sendClarifyAnswer(txt, pid: pid, p: p)
+        default:
+            // a single-select choice button — its identifier is the RAW choice
+            sendClarifyAnswer(ident, pid: pid, p: p)
+        }
+    }
+
+    /// Send clarify.respond and verify the backend resolved it. A nil frame (socket
+    /// down) or an error (stale runtime sid — the backend detaches on every WS drop)
+    /// is NOT success: re-attach for a fresh runtime sid and retry once, like
+    /// respondApproval. The card stays until Hermes accepts the answer.
+    func sendClarifyAnswer(_ answer: String, pid: String, p: [String: Any], retriesLeft: Int = 1) {
+        let sid = jsonString(p["session_id"]) ?? runtimeSid ?? ""
+        let gen = jsonInt(p["execution_generation"]) ?? executionGeneration ?? 0
+        debugLog("clarify respond send: answer=\(answer.prefix(60)) pid=\(pid) gen=\(gen) retries=\(retriesLeft)")
+        for b in clarifyButtons { b.isEnabled = false }
+        gw.request("clarify.respond", [
+            "session_id": sid,
+            "execution_generation": gen,
+            "prompt_id": pid,
+            "answer": answer,
+        ]) { [weak self] frame in
+            guard let self else { return }
+            let result = frame?["result"] as? [String: Any]
+            if frame?["error"] == nil, result != nil {
+                debugLog("clarify respond OK: pid=\(pid)")
+                self.pendingClarify = nil
+                self.waitingForInput = false
+                self.removeClarifyCard()
+                self.flashStatus("✓ Answered — Hermes is thinking")
+                self.updateStatusRow()
+            } else if retriesLeft > 0 {
+                let errDesc = frame.flatMap { ($0["error"] as? [String: Any]).map { String(describing: $0) } } ?? "nil frame"
+                debugLog("clarify respond failed (\(errDesc)); re-attaching and retrying once")
+                if let stored = self.currentStoredId, !stored.isEmpty {
+                    self.resumeStored(stored) {
+                        var p2 = p
+                        p2["session_id"] = self.runtimeSid ?? sid
+                        self.sendClarifyAnswer(answer, pid: pid, p: p2, retriesLeft: 0)
+                    }
+                } else {
+                    self.clarifyDeliveryFailed()
+                }
+            } else {
+                self.clarifyDeliveryFailed()
+            }
+        }
+    }
+
+    func clarifyDeliveryFailed() {
+        debugLog("clarify respond gave up — re-enabling buttons")
+        flashStatus("Couldn't deliver the answer — answer in the Hermes app")
+        for b in clarifyButtons { b.isEnabled = true }
+        updateStatusRow()
     }
 
     func approvalButton(_ title: String, choice: String, primary: Bool) -> NSButton {
